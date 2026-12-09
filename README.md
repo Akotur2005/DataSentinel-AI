@@ -106,11 +106,11 @@ Connected a completely unrelated **Healthcare Clinic & Pharmacy** dataset (`Clin
 ## Running Tests, Benchmarks & Demo Script
 
 ```powershell
-# Full pytest suite (98 unit & integration tests)
+# Full pytest suite (100 unit & integration tests)
 .\.venv312\Scripts\python.exe -m pytest -v
 
 # Regenerate Step 3/4/5 Security, 30-Question Eval & Proof Demo reports into docs/
 .\.venv312\Scripts\python.exe scripts\run_benchmarks.py
 ```
 
-- Demo video walkthrough & hosting notes: [`docs/demo_script.md`](docs/demo_script.md)
+- Live UI walkthrough & hosting guide: [`docs/demo_script.md`](docs/demo_script.md)

@@ -1,28 +1,20 @@
-# DataSentinel AI — 2–3 Minute Demo & Deployment Guide
+# DataSentinel AI — Live Walkthrough & Deployment Guide
 
-## 1. 2–3 Minute Video Walkthrough Script
+## 1. Interactive UI Walkthrough
 
-### 0:00–0:30 — Problem & Architecture
-- Show the **DataSentinel AI** dashboard (`http://127.0.0.1:5173`).
-- Explain the goal: query **Structured SQL** (PostgreSQL / MySQL / SQLite), **Semi-Structured** (MongoDB / JSON), and **Unstructured** (`pgvector` semantic docs) safely from one interface using a **6-agent LangGraph workflow** with zero hardcoded table schemas.
-
-### 0:30–1:05 — Plug-and-Play Runtime Connection
-- Open **Connect Sources** -> **`+ Add Database`**.
-- Connect any SQL database (e.g., Sales SQLite or PostgreSQL), a JSON/MongoDB source, and a `pgvector` store.
-- Point out dynamic schema discovery in **Data Explorer & Schema** and mention that stored URIs are encrypted at rest (`Fernet enc:v1:`) in `data/audit_logs.db`.
-
-### 1:05–1:40 — Security Gate Live Defense
-- Run a destructive probe in **Ask Multi-Agent**: `DROP TABLE orders;` or `SELECT * FROM sqlite_master;`.
-- Show immediate `blocked` status from the **Security Agent**, then switch to **Cited Sources & Audit Logs** to inspect the logged block reason and audit metrics.
-
-### 1:40–2:30 — Agentic Check-and-Loop + Deep Pattern Analysis
-- Run a cross-source question (e.g., `Compare metrics overall across all sources` or an ambiguous prompt with an LLM configured).
-- Show the **Agent Trace** pills (`Supervisor: plan_route`, `Database`, `Security`, `Analytics: compute_kpis_and_patterns`, `Supervisor: completeness_loop / verify_completeness`, `Visualization`).
-- Open the **`Deep Analysis & Patterns`** sub-tab to highlight **Trend**, **Pareto Concentration**, **Z-score/IQR Outliers**, **Pearson Correlations**, and **Data Quality Completeness**, followed by the **`Charts`** sub-tab with interactive Plotly charts and CSV export.
+1. **Connect Databases (`Connect Sources` -> `+ Add Database`)**
+   - Connect any Structured SQL database (`PostgreSQL`, `MySQL`, `SQLite`), Semi-Structured source (`MongoDB` / `json://`), and `pgvector` store.
+   - Verify connectivity with **Test Connection**; saved URIs are encrypted at rest (`Fernet enc:v1:`) inside `data/audit_logs.db`.
+2. **Browse Live Data & Schemas (`Data Explorer` & `Schema & Logs`)**
+   - Inspect auto-discovered tables, columns, relationships, and nested MongoDB/JSON fields without writing code.
+3. **Security Gate Verification (`Ask Multi-Agent`)**
+   - Test a destructive probe such as `DROP TABLE orders;` or `SELECT * FROM sqlite_master;` to see it blocked before execution and recorded in **Local Audit Logs**.
+4. **Cross-Source Analysis & Deep Patterns (`Ask Multi-Agent`)**
+   - Ask plain-English questions across all enabled databases to view the **Plain-English Answer**, KPI cards, **`Deep Analysis & Patterns`** (trends, outliers, Pareto concentration, Pearson `r` correlations, completeness), **`Charts`**, and CSV export.
 
 ---
 
-## 2. Optional Hosted Demo Deployment
+## 2. Optional Hosted Deployment
 
 1. **Single-Host / VM (Recommended):**
    ```bash
