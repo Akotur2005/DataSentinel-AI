@@ -1,0 +1,376 @@
+"""Plug-and-play connector for structured (SQL / relational) data sources."""
+
+import time
+from decimal import Decimal
+from typing import Any
+
+from sqlalchemy import create_engine, inspect, text
+from sqlalchemy.engine import Engine, make_url
+
+SYSTEM_SCHEMAS = {"pg_catalog", "information_schema", "mysql", "performance_schema", "sys"}
+
+
+def normalize_structured_uri(uri: str) -> str:
+    """Normalize standard postgres://, postgresql://, and mysql:// URIs to installed drivers."""
+    cleaned = uri.strip()
+    if cleaned.startswith("postgres://"):
+        return "postgresql+psycopg://" + cleaned[len("postgres://") :]
+    if cleaned.startswith("postgresql://"):
+        return "postgresql+psycopg://" + cleaned[len("postgresql://") :]
+    if cleaned.startswith("mysql://"):
+        return "mysql+pymysql://" + cleaned[len("mysql://") :]
+    return cleaned
+
+
+def _serialize_value(value: Any) -> Any:
+    if isinstance(value, Decimal):
+        return float(value)
+    if hasattr(value, "isoformat"):
+        return value.isoformat()
+    if isinstance(value, bytes):
+        return value.decode("utf-8", errors="replace")
+    return value
+
+
+def mask_uri(uri: str) -> str:
+    """Return a display-safe connection string with password masked."""
+    try:
+        url = make_url(normalize_structured_uri(uri))
+        return url.render_as_string(hide_password=True)
+    except Exception:
+        return uri
+
+
+def detect_dialect(uri: str) -> str:
+    """Identify the SQL dialect name from a SQLAlchemy URI."""
+    try:
+        return make_url(normalize_structured_uri(uri)).get_backend_name()
+    except Exception:
+        return "unknown"
+
+
+def create_structured_engine(uri: str) -> Engine:
+    """Build a SQLAlchemy engine for any supported structured SQL URI."""
+    norm_uri = normalize_structured_uri(uri)
+    dialect = detect_dialect(norm_uri)
+    connect_args: dict[str, Any] = {}
+    if dialect in {"postgresql", "mysql"}:
+        connect_args["connect_timeout"] = 8
+    elif dialect == "sqlite":
+        connect_args["timeout"] = 5
+    return create_engine(norm_uri, pool_pre_ping=True, connect_args=connect_args)
+
+
+def _discover_tables_pg(conn: Any) -> list[str]:
+    """Discover PostgreSQL tables/views selectable by the active user without touching pg_collation."""
+    rows = conn.execute(
+        text(
+            """
+            SELECT table_name
+            FROM information_schema.tables
+            WHERE table_schema = current_schema()
+              AND table_type IN ('BASE TABLE', 'VIEW')
+              AND has_table_privilege(format('%I.%I', table_schema, table_name), 'SELECT')
+            ORDER BY table_name
+            """
+        )
+    )
+    return [str(r[0]) for r in rows]
+
+
+def _discover_tables(engine: Engine) -> list[str]:
+    """Discover user tables dynamically without hardcoding table names."""
+    if engine.dialect.name == "postgresql":
+        with engine.connect() as conn:
+            return _discover_tables_pg(conn)
+
+    inspector = inspect(engine)
+    tables: list[str] = []
+    for table_name in inspector.get_table_names():
+        if table_name.startswith("sqlite_"):
+            continue
+        tables.append(table_name)
+    return sorted(tables)
+
+
+def test_structured_connection(uri: str) -> dict[str, Any]:
+    """Validate connectivity and return basic metadata for a structured SQL source."""
+    dialect = detect_dialect(uri)
+    engine: Engine | None = None
+    try:
+        engine = create_structured_engine(uri)
+        with engine.connect() as conn:
+            conn.execute(text("SELECT 1"))
+        tables = _discover_tables(engine)
+        return {
+            "connected": True,
+            "dialect": dialect,
+            "masked_uri": mask_uri(uri),
+            "table_count": len(tables),
+            "tables": tables,
+            "error": None,
+        }
+    except Exception as exc:
+        return {
+            "connected": False,
+            "dialect": dialect,
+            "masked_uri": mask_uri(uri),
+            "table_count": 0,
+            "tables": [],
+            "error": str(exc),
+        }
+    finally:
+        if engine is not None:
+            engine.dispose()
+
+
+def get_structured_summary(uri: str) -> dict[str, Any]:
+    """Discover all tables and row counts (fast metadata estimates for large PostgreSQL DBs)."""
+    dialect = detect_dialect(uri)
+    engine: Engine | None = None
+    counts: dict[str, int] = {}
+    try:
+        engine = create_structured_engine(uri)
+        tables = _discover_tables(engine)
+        if dialect == "postgresql" and len(tables) > 15:
+            # Avoid running slow exact COUNT(*) sequentially across dozens of large external tables
+            counts = {t: 0 for t in tables}
+            try:
+                with engine.connect() as conn:
+                    est_rows = conn.execute(
+                        text(
+                            """
+                            SELECT c.relname, GREATEST(c.reltuples::bigint, 0) AS est_rows
+                            FROM pg_class c
+                            JOIN pg_namespace n ON n.oid = c.relnamespace
+                            WHERE n.nspname = current_schema()
+                              AND c.relkind IN ('r', 'p', 'v', 'm')
+                            """
+                        )
+                    )
+                    for name, est in est_rows:
+                        if str(name) in counts:
+                            counts[str(name)] = int(est or 0)
+            except Exception:
+                pass
+        elif dialect == "mysql":
+            # Avoid slow full-table COUNT(*) scans across multi-million-row remote MySQL tables
+            counts = {t: 0 for t in tables}
+            try:
+                with engine.connect() as conn:
+                    est_rows = conn.execute(
+                        text(
+                            """
+                            SELECT TABLE_NAME, COALESCE(TABLE_ROWS, 0) AS est_rows
+                            FROM information_schema.tables
+                            WHERE TABLE_SCHEMA = DATABASE()
+                            """
+                        )
+                    )
+                    for name, est in est_rows:
+                        if str(name) in counts:
+                            counts[str(name)] = int(est or 0)
+            except Exception:
+                pass
+        else:
+            preparer = engine.dialect.identifier_preparer
+            with engine.connect() as conn:
+                for table in tables:
+                    quoted = preparer.quote(table)
+                    try:
+                        if dialect == "postgresql":
+                            with conn.begin():
+                                conn.execute(text("SET LOCAL statement_timeout = 1500"))
+                                counts[table] = int(
+                                    conn.execute(text(f"SELECT COUNT(*) FROM {quoted}")).scalar_one()
+                                )
+                        else:
+                            counts[table] = int(
+                                conn.execute(text(f"SELECT COUNT(*) FROM {quoted}")).scalar_one()
+                            )
+                    except Exception:
+                        counts[table] = 0
+
+        return {
+            "connected": True,
+            "dialect": dialect,
+            "masked_uri": mask_uri(uri),
+            "entities": counts,
+            "error": None,
+        }
+    except Exception as exc:
+        return {
+            "connected": False,
+            "dialect": dialect,
+            "masked_uri": mask_uri(uri),
+            "entities": {},
+            "error": str(exc),
+        }
+    finally:
+        if engine is not None:
+            engine.dispose()
+
+
+def get_structured_schema(uri: str) -> dict[str, Any]:
+    """Introspect tables, columns, types, and foreign keys dynamically."""
+    dialect = detect_dialect(uri)
+    engine = create_structured_engine(uri)
+    tables: dict[str, list[dict[str, Any]]] = {}
+    foreign_keys: list[str] = []
+    try:
+        discovered = _discover_tables(engine)
+        if dialect == "postgresql":
+            # Query information_schema directly so restricted roles (no pg_collation access) still succeed
+            tables = {t: [] for t in discovered}
+            with engine.connect() as conn:
+                col_rows = conn.execute(
+                    text(
+                        """
+                        SELECT table_name, column_name, data_type, is_nullable
+                        FROM information_schema.columns
+                        WHERE table_schema = current_schema()
+                          AND table_name = ANY(:tables)
+                        ORDER BY table_name, ordinal_position
+                        """
+                    ),
+                    {"tables": discovered},
+                )
+                for row in col_rows:
+                    tables[str(row.table_name)].append(
+                        {
+                            "column": str(row.column_name),
+                            "type": str(row.data_type),
+                            "nullable": str(row.is_nullable).upper() == "YES",
+                        }
+                    )
+                try:
+                    fk_rows = conn.execute(
+                        text(
+                            """
+                            SELECT
+                                tc.table_name AS source_table,
+                                kcu.column_name AS source_column,
+                                ccu.table_name AS target_table,
+                                ccu.column_name AS target_column
+                            FROM information_schema.table_constraints AS tc
+                            JOIN information_schema.key_column_usage AS kcu
+                              ON tc.constraint_name = kcu.constraint_name
+                             AND tc.table_schema = kcu.table_schema
+                            JOIN information_schema.constraint_column_usage AS ccu
+                              ON ccu.constraint_name = tc.constraint_name
+                             AND ccu.table_schema = tc.table_schema
+                            WHERE tc.constraint_type = 'FOREIGN KEY'
+                              AND tc.table_schema = current_schema()
+                            ORDER BY tc.table_name, kcu.column_name
+                            """
+                        )
+                    )
+                    for fk in fk_rows:
+                        foreign_keys.append(
+                            f"{fk.source_table}.{fk.source_column} -> {fk.target_table}.{fk.target_column}"
+                        )
+                except Exception:
+                    pass
+        else:
+            inspector = inspect(engine)
+            for table_name in discovered:
+                cols = []
+                try:
+                    for col in inspector.get_columns(table_name):
+                        cols.append(
+                            {
+                                "column": col["name"],
+                                "type": str(col["type"]),
+                                "nullable": bool(col.get("nullable", True)),
+                            }
+                        )
+                except Exception:
+                    pass
+                tables[table_name] = cols
+
+                try:
+                    for fk in inspector.get_foreign_keys(table_name):
+                        referred_table = fk.get("referred_table")
+                        constrained = fk.get("constrained_columns") or []
+                        referred_cols = fk.get("referred_columns") or []
+                        for src_col, tgt_col in zip(constrained, referred_cols):
+                            foreign_keys.append(
+                                f"{table_name}.{src_col} -> {referred_table}.{tgt_col}"
+                            )
+                except Exception:
+                    pass
+    finally:
+        engine.dispose()
+
+    lines = [f"Structured Source Schema ({dialect}):"]
+    for table_name, cols in list(tables.items())[:50]:
+        col_str = ", ".join(f"{c['column']} ({c['type']})" for c in cols)
+        lines.append(f"- {table_name}: {col_str}")
+    if len(tables) > 50:
+        lines.append(f"... and {len(tables) - 50} more tables.")
+    if foreign_keys:
+        lines.append("\nRelationships:")
+        lines.extend(f"- {fk}" for fk in foreign_keys[:50])
+
+    return {
+        "dialect": dialect,
+        "entities": tables,
+        "relationships": foreign_keys,
+        "schema_text": "\n".join(lines),
+    }
+
+
+def preview_structured_entity(uri: str, entity: str, limit: int = 15) -> list[dict[str, Any]]:
+    """Preview rows from any discovered table in the connected structured source."""
+    safe_limit = max(1, min(limit, 50))
+    engine = create_structured_engine(uri)
+    try:
+        available = _discover_tables(engine)
+        if entity not in available:
+            raise ValueError(f"Entity '{entity}' was not found. Available: {available[:30]}")
+        quoted = engine.dialect.identifier_preparer.quote(entity)
+        with engine.connect() as conn:
+            with conn.begin():
+                if engine.dialect.name == "postgresql":
+                    conn.execute(text("SET TRANSACTION READ ONLY"))
+                    conn.execute(text("SET LOCAL statement_timeout = 5000"))
+                elif engine.dialect.name == "mysql":
+                    conn.execute(text("SET TRANSACTION READ ONLY"))
+                elif engine.dialect.name == "sqlite":
+                    conn.execute(text("PRAGMA query_only = ON"))
+                rows = conn.execute(text(f"SELECT * FROM {quoted} LIMIT :limit"), {"limit": safe_limit})
+                return [{k: _serialize_value(v) for k, v in row._mapping.items()} for row in rows]
+    finally:
+        engine.dispose()
+
+
+def execute_readonly_sql(
+    uri: str,
+    sql: str,
+    timeout_ms: int = 5000,
+) -> tuple[list[str], list[dict[str, Any]], float]:
+    """Execute a validated SELECT query in read-only mode with dialect-appropriate timeout."""
+    dialect = detect_dialect(uri)
+    engine = create_structured_engine(uri)
+    start = time.perf_counter()
+    try:
+        with engine.connect() as conn:
+            with conn.begin():
+                if dialect == "postgresql":
+                    conn.execute(text("SET TRANSACTION READ ONLY"))
+                    conn.execute(text(f"SET LOCAL statement_timeout = {int(timeout_ms)}"))
+                elif dialect == "mysql":
+                    conn.execute(text("SET TRANSACTION READ ONLY"))
+                elif dialect == "sqlite":
+                    conn.execute(text("PRAGMA query_only = ON"))
+
+                result = conn.execute(text(sql))
+                columns = list(result.keys())
+                rows = [
+                    {k: _serialize_value(v) for k, v in row._mapping.items()}
+                    for row in result.fetchall()
+                ]
+        elapsed_ms = round((time.perf_counter() - start) * 1000, 2)
+        return columns, rows, elapsed_ms
+    finally:
+        engine.dispose()

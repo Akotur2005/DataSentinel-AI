@@ -1,0 +1,63 @@
+services:
+  backend:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: datasentinel-backend
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      API_HOST: 0.0.0.0
+      API_PORT: 8000
+      AUDIT_DB_PATH: /app/data/audit_logs.db
+    volumes:
+      - ./data:/app/data
+    ports:
+      - "${API_PORT:-8000}:8000"
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    container_name: datasentinel-frontend
+    restart: unless-stopped
+    depends_on:
+      - backend
+    ports:
+      - "${FRONTEND_PORT:-5173}:80"
+
+  # Optional local demo databases (start with: docker compose --profile demo up -d --build)
+  demo-postgres:
+    profiles: ["demo"]
+    image: pgvector/pgvector:pg16
+    container_name: datasentinel-demo-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-datasentinel}
+      POSTGRES_USER: ${POSTGRES_ADMIN_USER:-datasentinel_admin}
+      POSTGRES_PASSWORD: ${POSTGRES_ADMIN_PASSWORD:-datasentinel_admin_pass}
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./db/postgres/init:/docker-entrypoint-initdb.d:ro
+
+  demo-mongodb:
+    profiles: ["demo"]
+    image: mongo:7
+    container_name: datasentinel-demo-mongodb
+    restart: unless-stopped
+    environment:
+      MONGO_INITDB_ROOT_USERNAME: ${MONGO_ADMIN_USER:-datasentinel_admin}
+      MONGO_INITDB_ROOT_PASSWORD: ${MONGO_ADMIN_PASSWORD:-datasentinel_admin_pass}
+      MONGO_INITDB_DATABASE: ${MONGO_DB:-datasentinel}
+    ports:
+      - "${MONGO_PORT:-27017}:27017"
+    volumes:
+      - mongo_data:/data/db
+      - ./db/mongo/init:/docker-entrypoint-initdb.d:ro
+
+volumes:
+  postgres_data:
+  mongo_data:

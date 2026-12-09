@@ -1,0 +1,400 @@
+"""FastAPI backend for DataSentinel AI (Phases 1-5: Plug-and-Play Sources + Vector DB + 6-Agent LangGraph)."""
+
+from typing import Any
+
+from fastapi import FastAPI, HTTPException, Query
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel, Field
+
+from datasentinel import __version__
+from datasentinel.agents.graph import run_multi_agent_workflow
+from datasentinel.db.audit import get_audit_metrics, get_recent_query_logs
+from datasentinel.db.manager import get_connection_manager
+from datasentinel.db.semi_structured import test_semi_structured_connection
+from datasentinel.db.structured import test_structured_connection
+from datasentinel.db.vector_store import test_vector_connection
+from datasentinel.embeddings.ingest import (
+    ingest_documents_to_vector_store,
+    ingest_from_semi_structured,
+)
+from datasentinel.embeddings.search import answer_unstructured_question
+
+app = FastAPI(
+    title="DataSentinel AI API",
+    version=__version__,
+    description="Plug-and-Play 6-Agent Data Analysis Platform (Structured, Semi-Structured & Unstructured)",
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[
+        "http://localhost:5173",
+        "http://127.0.0.1:5173",
+        "http://localhost:4173",
+        "http://127.0.0.1:4173",
+        "http://localhost:3000",
+    ],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+class ConnectionPayload(BaseModel):
+    """Plug-and-play Structured or Semi-Structured connection payload."""
+
+    name: str = Field(default="Custom Source", max_length=120)
+    uri: str = Field(..., min_length=3, max_length=1000)
+    department: str = Field(default="", max_length=80)
+    included: bool = True
+    replace_existing: bool = False
+
+
+class VectorConnectionPayload(BaseModel):
+    """Plug-and-play PostgreSQL pgvector connection payload."""
+
+    name: str = Field(default="PostgreSQL pgvector Store", max_length=120)
+    write_uri: str = Field(..., min_length=10, max_length=1000)
+    ro_uri: str = Field(default="", max_length=1000)
+    table_name: str = Field(default="datasentinel_embeddings", min_length=1, max_length=100)
+    department: str = Field(default="", max_length=80)
+    included: bool = True
+    replace_existing: bool = False
+
+
+class SourceTogglePayload(BaseModel):
+    """Toggle whether a connected source is included in Multi-Agent queries."""
+
+    included: bool
+
+
+class TestConnectionPayload(BaseModel):
+    """Payload to test any Structured, Semi-Structured, or Vector URI before connecting."""
+
+    source_type: str = Field(..., pattern="^(structured|semi_structured|vector)$")
+    uri: str = Field(..., min_length=3, max_length=1000)
+    table_name: str = Field(default="datasentinel_embeddings", max_length=100)
+
+
+class VectorIngestPayload(BaseModel):
+    """Ingest unstructured text from a connected Semi-Structured entity or direct records."""
+
+    source_entity: str = Field(default="custom_text", min_length=1, max_length=100)
+    text_fields: list[str] | None = None
+    records: list[dict[str, Any]] | None = None
+    semi_source_id: str | None = None
+    vector_source_id: str | None = None
+
+
+class VectorSearchPayload(BaseModel):
+    """Direct Phase 4 semantic vector search payload."""
+
+    query: str = Field(..., min_length=2, max_length=1000)
+    k: int = Field(default=5, ge=1, le=20)
+    source_entity: str | None = None
+    source_id: str | None = None
+
+
+class AskRequest(BaseModel):
+    """Natural-language question payload."""
+
+    question: str = Field(..., min_length=3, max_length=1000)
+    target: str = Field(
+        default="auto",
+        pattern="^(auto|agents|structured|semi_structured|unstructured|admin)$",
+    )
+
+
+class AskResponse(BaseModel):
+    """Unified multi-agent analysis response."""
+
+    phase: str
+    status: str
+    target: str = ""
+    source_name: str = ""
+    dialect: str = ""
+    generator_mode: str = ""
+    llm_provider: str = ""
+    llm_model: str = ""
+    answer: str
+    sql: str = ""
+    query_spec: dict = Field(default_factory=dict)
+    validation: dict = Field(default_factory=dict)
+    attempts: int = 1
+    execution_ms: float = 0.0
+    columns: list[str] = Field(default_factory=list)
+    rows: list[dict] = Field(default_factory=list)
+    sources: list[dict] = Field(default_factory=list)
+    included_sources: list[dict] = Field(default_factory=list)
+    excluded_sources: list[dict] = Field(default_factory=list)
+    source_results: list[dict] = Field(default_factory=list)
+    chart_spec: dict | None = None
+    charts: list[dict] = Field(default_factory=list)
+    analytics_summary: dict = Field(default_factory=dict)
+    admin_report: dict = Field(default_factory=dict)
+    agent_trace: list[dict] = Field(default_factory=list)
+
+
+@app.get("/health")
+def health() -> dict:
+    """Report backend readiness and current external data source connection states."""
+    manager = get_connection_manager()
+    return {
+        "status": "ok",
+        "phase": "Phase 7 - Testing and delivery",
+        "structured": manager.structured_summary(),
+        "semi_structured": manager.semi_structured_summary(),
+        "unstructured": manager.vector_summary(),
+    }
+
+
+@app.get("/api/v1/status")
+def system_status() -> dict:
+    """Return active data sources, pgvector status, and 7-phase progress."""
+    manager = get_connection_manager()
+    return {
+        "version": __version__,
+        "current_phase": 7,
+        "phases": [
+            {"phase": 1, "name": "Setup & plug-and-play sources", "status": "done"},
+            {"phase": 2, "name": "Structured SQL querying", "status": "done"},
+            {"phase": 3, "name": "Semi-structured querying", "status": "done"},
+            {"phase": 4, "name": "Unstructured vector search", "status": "done"},
+            {"phase": 5, "name": "Multi-agent system", "status": "done"},
+            {"phase": 6, "name": "Charts and interface", "status": "done"},
+            {"phase": 7, "name": "Testing and delivery", "status": "done"},
+        ],
+        "structured": manager.structured_summary(),
+        "semi_structured": manager.semi_structured_summary(),
+        "unstructured": manager.vector_summary(),
+    }
+
+
+@app.get("/api/v1/connections")
+def list_connections() -> dict:
+    """Describe currently connected Structured, Semi-Structured, and Vector sources."""
+    return get_connection_manager().describe_connections()
+
+
+@app.post("/api/v1/connections/test")
+def test_connection(payload: TestConnectionPayload) -> dict:
+    """Test any Structured, Semi-Structured, or pgvector URI without activating it."""
+    if payload.source_type == "structured":
+        return test_structured_connection(payload.uri)
+    if payload.source_type == "semi_structured":
+        return test_semi_structured_connection(payload.uri)
+    return test_vector_connection(payload.uri, table_name=payload.table_name)
+
+
+@app.post("/api/v1/connections/structured")
+def connect_structured(payload: ConnectionPayload) -> dict:
+    """Plug in a Structured SQL source at runtime (multiple sources supported)."""
+    result = get_connection_manager().set_structured(
+        payload.name,
+        payload.uri,
+        department=payload.department,
+        included=payload.included,
+        replace_existing=payload.replace_existing,
+    )
+    if not result["connected"]:
+        raise HTTPException(status_code=400, detail=result.get("error") or "Connection failed")
+    return result
+
+
+@app.post("/api/v1/connections/semi-structured")
+def connect_semi_structured(payload: ConnectionPayload) -> dict:
+    """Plug in a Semi-Structured source at runtime (multiple sources supported)."""
+    result = get_connection_manager().set_semi_structured(
+        payload.name,
+        payload.uri,
+        department=payload.department,
+        included=payload.included,
+        replace_existing=payload.replace_existing,
+    )
+    if not result["connected"]:
+        raise HTTPException(status_code=400, detail=result.get("error") or "Connection failed")
+    return result
+
+
+@app.post("/api/v1/connections/vector")
+def connect_vector(payload: VectorConnectionPayload) -> dict:
+    """Plug in a PostgreSQL pgvector database/table for Unstructured vector search (multiple supported)."""
+    result = get_connection_manager().set_vector(
+        name=payload.name,
+        write_uri=payload.write_uri,
+        ro_uri=payload.ro_uri,
+        table_name=payload.table_name,
+        department=payload.department,
+        included=payload.included,
+        replace_existing=payload.replace_existing,
+    )
+    if not result["connected"]:
+        raise HTTPException(status_code=400, detail=result.get("error") or "Connection failed")
+    return result
+
+
+@app.patch("/api/v1/sources/{source_id}")
+def toggle_source_inclusion(source_id: str, payload: SourceTogglePayload) -> dict:
+    """Include or pause a registered source without disconnecting it."""
+    try:
+        return get_connection_manager().set_source_included(source_id, payload.included)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@app.delete("/api/v1/sources/{source_id}")
+def remove_source(source_id: str) -> dict:
+    """Disconnect and remove a specific source by ID."""
+    removed = get_connection_manager().remove_source(source_id)
+    if not removed:
+        raise HTTPException(status_code=404, detail=f"Source '{source_id}' not found.")
+    return {"removed": True, "source_id": source_id}
+
+
+@app.post("/api/v1/vector/ingest")
+def ingest_vector_documents(payload: VectorIngestPayload) -> dict:
+    """Chunk, embed, and store text into a connected pgvector database."""
+    try:
+        if payload.records is not None:
+            return ingest_documents_to_vector_store(
+                records=payload.records,
+                source_entity=payload.source_entity,
+                text_fields=payload.text_fields,
+                vector_source_id=payload.vector_source_id,
+            )
+        return ingest_from_semi_structured(
+            entity=payload.source_entity,
+            text_fields=payload.text_fields,
+            semi_source_id=payload.semi_source_id,
+            vector_source_id=payload.vector_source_id,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+
+@app.post("/api/v1/vector/search")
+def search_vector_documents(payload: VectorSearchPayload) -> dict:
+    """Run Phase 4 fixed semantic search directly against pgvector."""
+    try:
+        return answer_unstructured_question(
+            question=payload.query,
+            k=payload.k,
+            source_entity=payload.source_entity,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+
+@app.get("/api/v1/schema/structured")
+def structured_schema(source_id: str | None = Query(default=None)) -> dict:
+    """Return auto-discovered schema for a Structured source."""
+    try:
+        return get_connection_manager().structured_schema(source_id=source_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+
+@app.get("/api/v1/schema/semi-structured")
+def semi_structured_schema(source_id: str | None = Query(default=None)) -> dict:
+    """Return inferred field schema for a Semi-Structured source."""
+    try:
+        return get_connection_manager().semi_structured_schema(source_id=source_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+
+@app.get("/api/v1/logs")
+def query_logs(limit: int = Query(default=20, ge=1, le=100)) -> dict:
+    """Return recent local query audit logs."""
+    logs = get_recent_query_logs(limit=limit)
+    return {"count": len(logs), "logs": logs}
+
+
+@app.get("/api/v1/metrics")
+def system_metrics() -> dict:
+    """Phase 7 endpoint: return aggregated query execution, security block, and source metrics."""
+    conns = get_connection_manager().describe_connections()
+    return {
+        "audit": get_audit_metrics(),
+        "sources": {
+            "structured": conns["structured"]["source_count"],
+            "semi_structured": conns["semi_structured"]["source_count"],
+            "unstructured": conns["unstructured"]["source_count"],
+            "total_connected": len(conns["all_sources"]),
+            "total_included": len(conns["included_sources"]),
+        },
+    }
+
+
+@app.get("/api/v1/data/structured/{entity}")
+def read_structured_preview(
+    entity: str,
+    limit: int = Query(default=15, ge=1, le=50),
+    source_id: str | None = Query(default=None),
+) -> dict:
+    """Preview rows from any discovered entity in a Structured source."""
+    try:
+        rows = get_connection_manager().preview_structured(
+            entity=entity, limit=limit, source_id=source_id
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    return {"entity": entity, "count": len(rows), "rows": rows}
+
+
+@app.get("/api/v1/data/semi-structured/{entity}")
+def read_semi_structured_preview(
+    entity: str,
+    limit: int = Query(default=10, ge=1, le=50),
+    source_id: str | None = Query(default=None),
+) -> dict:
+    """Preview records from any discovered entity in a Semi-Structured source."""
+    try:
+        docs = get_connection_manager().preview_semi_structured(
+            entity=entity, limit=limit, source_id=source_id
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    return {"entity": entity, "count": len(docs), "documents": docs}
+
+
+@app.get("/api/v1/data/unstructured")
+def read_unstructured_preview(
+    limit: int = Query(default=15, ge=1, le=50),
+    source_id: str | None = Query(default=None),
+) -> dict:
+    """Preview indexed chunks from a connected Unstructured pgvector source."""
+    try:
+        chunks = get_connection_manager().preview_vector(limit=limit, source_id=source_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    return {"count": len(chunks), "chunks": chunks}
+
+
+@app.post("/api/v1/ask", response_model=AskResponse)
+def ask_question(payload: AskRequest) -> AskResponse:
+    """Phase 5 endpoint: run the 6-agent LangGraph workflow across all connected data layers."""
+    try:
+        result = run_multi_agent_workflow(
+            question=payload.question,
+            target_hint=payload.target,
+        )
+        return AskResponse(**result)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc

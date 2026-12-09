@@ -1,0 +1,76 @@
+"""Phase 1 plug-and-play tests for Structured and Semi-Structured connectors."""
+
+import json
+import sqlite3
+from pathlib import Path
+
+from datasentinel.db.manager import ConnectionManager
+
+
+def _create_sample_sqlite(db_path: Path) -> str:
+    conn = sqlite3.connect(db_path)
+    conn.execute(
+        "CREATE TABLE inventory (item_id INTEGER PRIMARY KEY, category TEXT, stock INTEGER, unit_cost REAL)"
+    )
+    conn.executemany(
+        "INSERT INTO inventory (category, stock, unit_cost) VALUES (?, ?, ?)",
+        [
+            ("Sensors", 42, 29.5),
+            ("Gateways", 15, 180.0),
+            ("Cables", 120, 9.0),
+        ],
+    )
+    conn.commit()
+    conn.close()
+    return f"sqlite:///{db_path.as_posix()}"
+
+
+def _create_sample_json_dir(json_dir: Path) -> str:
+    json_dir.mkdir(parents=True, exist_ok=True)
+    events = [
+        {"event_id": "E1", "severity": "warning", "payload": {"node": "edge-01", "temp_c": 71}},
+        {"event_id": "E2", "severity": "info", "payload": {"node": "edge-02", "temp_c": 44}},
+    ]
+    (json_dir / "telemetry_events.json").write_text(json.dumps(events), encoding="utf-8")
+    return f"json://{json_dir.as_posix()}"
+
+
+def test_connection_manager_starts_unconnected_when_no_uris_configured() -> None:
+    manager = ConnectionManager()
+    summary_struct = manager.structured_summary()
+    summary_semi = manager.semi_structured_summary()
+    assert summary_struct["connected"] is False
+    assert summary_struct["status"] == "not_connected"
+    assert summary_semi["connected"] is False
+    assert summary_semi["status"] == "not_connected"
+
+
+def test_plug_and_play_structured_and_semi_structured(tmp_path: Path) -> None:
+    manager = ConnectionManager()
+
+    sql_uri = _create_sample_sqlite(tmp_path / "custom_warehouse.db")
+    struct_res = manager.set_structured("Custom Warehouse SQL", sql_uri)
+    assert struct_res["connected"] is True
+    assert "inventory" in struct_res["tables"]
+
+    schema = manager.structured_schema()
+    assert "inventory" in schema["entities"]
+    preview = manager.preview_structured("inventory", limit=5)
+    assert len(preview) == 3
+
+    semi_uri = _create_sample_json_dir(tmp_path / "semi_data")
+    semi_res = manager.set_semi_structured("Custom Telemetry JSON", semi_uri)
+    assert semi_res["connected"] is True
+    assert "telemetry_events" in semi_res["entities"]
+
+    semi_schema = manager.semi_structured_schema()
+    assert "telemetry_events" in semi_schema["entities"]
+    docs = manager.preview_semi_structured("telemetry_events", limit=5)
+    assert len(docs) == 2
+
+    # Simulate backend restart / reload with a fresh ConnectionManager instance
+    reloaded = ConnectionManager()
+    conns = reloaded.describe_connections()
+    assert conns["structured"]["source_count"] == 1
+    assert conns["semi_structured"]["source_count"] == 1
+    assert conns["structured"]["sources"][0]["name"] == "Custom Warehouse SQL"
