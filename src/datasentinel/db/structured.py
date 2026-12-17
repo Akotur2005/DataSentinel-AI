@@ -2,17 +2,34 @@
 
 import time
 from decimal import Decimal
+from threading import Lock
 from typing import Any
 
 from sqlalchemy import create_engine, inspect, text
 from sqlalchemy.engine import Engine, make_url
 
+from datasentinel.config import resolve_container_uri
+
 SYSTEM_SCHEMAS = {"pg_catalog", "information_schema", "mysql", "performance_schema", "sys"}
+_ENGINE_CACHE: dict[str, Engine] = {}
+_ENGINE_LOCK = Lock()
+
+
+def clear_engine_cache() -> None:
+    """Dispose and clear all cached SQLAlchemy engines."""
+    with _ENGINE_LOCK:
+        engines = list(_ENGINE_CACHE.values())
+        _ENGINE_CACHE.clear()
+    for engine in engines:
+        try:
+            engine.dispose()
+        except Exception:
+            pass
 
 
 def normalize_structured_uri(uri: str) -> str:
     """Normalize standard postgres://, postgresql://, and mysql:// URIs to installed drivers."""
-    cleaned = uri.strip()
+    cleaned = resolve_container_uri(uri)
     if cleaned.startswith("postgres://"):
         return "postgresql+psycopg://" + cleaned[len("postgres://") :]
     if cleaned.startswith("postgresql://"):
@@ -49,16 +66,46 @@ def detect_dialect(uri: str) -> str:
         return "unknown"
 
 
-def create_structured_engine(uri: str) -> Engine:
-    """Build a SQLAlchemy engine for any supported structured SQL URI."""
+def create_structured_engine(uri: str, use_pool: bool = True) -> Engine:
+    """Build or reuse a pooled SQLAlchemy engine for any supported structured SQL URI."""
     norm_uri = normalize_structured_uri(uri)
     dialect = detect_dialect(norm_uri)
-    connect_args: dict[str, Any] = {}
+    # Keep SQLite uncached so local file handles close immediately on Windows.
+    if use_pool and dialect != "sqlite":
+        with _ENGINE_LOCK:
+            cached = _ENGINE_CACHE.get(norm_uri)
+            if cached is not None:
+                return cached
+            connect_args: dict[str, Any] = {}
+            if dialect in {"postgresql", "mysql"}:
+                connect_args["connect_timeout"] = 4
+            engine = create_engine(
+                norm_uri,
+                pool_pre_ping=True,
+                pool_size=4,
+                max_overflow=6,
+                pool_recycle=300,
+                connect_args=connect_args,
+            )
+            _ENGINE_CACHE[norm_uri] = engine
+            return engine
+
+    connect_args = {}
     if dialect in {"postgresql", "mysql"}:
-        connect_args["connect_timeout"] = 8
+        connect_args["connect_timeout"] = 4
     elif dialect == "sqlite":
         connect_args["timeout"] = 5
     return create_engine(norm_uri, pool_pre_ping=True, connect_args=connect_args)
+
+
+def _dispose_if_uncached(engine: Engine, uri: str) -> None:
+    """Dispose temporary/SQLite engines while keeping shared network pools alive."""
+    if detect_dialect(uri) == "sqlite":
+        engine.dispose()
+        return
+    with _ENGINE_LOCK:
+        if _ENGINE_CACHE.get(normalize_structured_uri(uri)) is not engine:
+            engine.dispose()
 
 
 def _discover_tables_pg(conn: Any) -> list[str]:
@@ -98,7 +145,7 @@ def test_structured_connection(uri: str) -> dict[str, Any]:
     dialect = detect_dialect(uri)
     engine: Engine | None = None
     try:
-        engine = create_structured_engine(uri)
+        engine = create_structured_engine(uri, use_pool=False)
         with engine.connect() as conn:
             conn.execute(text("SELECT 1"))
         tables = _discover_tables(engine)
@@ -208,7 +255,7 @@ def get_structured_summary(uri: str) -> dict[str, Any]:
         }
     finally:
         if engine is not None:
-            engine.dispose()
+            _dispose_if_uncached(engine, uri)
 
 
 def get_structured_schema(uri: str) -> dict[str, Any]:
@@ -281,7 +328,7 @@ def get_structured_schema(uri: str) -> dict[str, Any]:
                             {
                                 "column": col["name"],
                                 "type": str(col["type"]),
-                                "nullable": bool(col.get("nullable", True)),
+                                "nullable": col.get("nullable", True),
                             }
                         )
                 except Exception:
@@ -300,7 +347,7 @@ def get_structured_schema(uri: str) -> dict[str, Any]:
                 except Exception:
                     pass
     finally:
-        engine.dispose()
+        _dispose_if_uncached(engine, uri)
 
     lines = [f"Structured Source Schema ({dialect}):"]
     for table_name, cols in list(tables.items())[:50]:
@@ -339,9 +386,9 @@ def preview_structured_entity(uri: str, entity: str, limit: int = 15) -> list[di
                 elif engine.dialect.name == "sqlite":
                     conn.execute(text("PRAGMA query_only = ON"))
                 rows = conn.execute(text(f"SELECT * FROM {quoted} LIMIT :limit"), {"limit": safe_limit})
-                return [{k: _serialize_value(v) for k, v in row._mapping.items()} for row in rows]
+                return [{str(k): _serialize_value(v) for k, v in row._mapping.items()} for row in rows]
     finally:
-        engine.dispose()
+        _dispose_if_uncached(engine, uri)
 
 
 def execute_readonly_sql(
@@ -358,19 +405,19 @@ def execute_readonly_sql(
             with conn.begin():
                 if dialect == "postgresql":
                     conn.execute(text("SET TRANSACTION READ ONLY"))
-                    conn.execute(text(f"SET LOCAL statement_timeout = {int(timeout_ms)}"))
+                    conn.execute(text(f"SET LOCAL statement_timeout = {timeout_ms}"))
                 elif dialect == "mysql":
                     conn.execute(text("SET TRANSACTION READ ONLY"))
                 elif dialect == "sqlite":
                     conn.execute(text("PRAGMA query_only = ON"))
 
                 result = conn.execute(text(sql))
-                columns = list(result.keys())
+                columns = [str(k) for k in result.keys()]
                 rows = [
-                    {k: _serialize_value(v) for k, v in row._mapping.items()}
+                    {str(k): _serialize_value(v) for k, v in row._mapping.items()}
                     for row in result.fetchall()
                 ]
         elapsed_ms = round((time.perf_counter() - start) * 1000, 2)
         return columns, rows, elapsed_ms
     finally:
-        engine.dispose()
+        _dispose_if_uncached(engine, uri)

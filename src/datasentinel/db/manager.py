@@ -1,11 +1,16 @@
 """Runtime plug-and-play multi-source Connection Manager for Structured, Semi-Structured, and Vector DBs."""
 
+import time
 from dataclasses import dataclass
 from threading import Lock
 from typing import Any
 
 from datasentinel.config import get_settings
-from datasentinel.db.audit import load_saved_sources, replace_saved_sources
+from datasentinel.db.audit import (
+    invalidate_semantic_cache,
+    load_saved_sources,
+    replace_saved_sources,
+)
 from datasentinel.db.semi_structured import (
     execute_readonly_semi_structured,
     get_semi_structured_schema,
@@ -15,6 +20,7 @@ from datasentinel.db.semi_structured import (
     test_semi_structured_connection,
 )
 from datasentinel.db.structured import (
+    clear_engine_cache,
     detect_dialect,
     execute_readonly_sql,
     get_structured_schema,
@@ -68,6 +74,9 @@ class ConnectionManager:
     def __init__(self, persist: bool = True) -> None:
         settings = get_settings()
         self._lock = Lock()
+        self._schema_lock = Lock()
+        self._schema_cache: dict[tuple[str, str, str], tuple[float, dict[str, Any]]] = {}
+        self._schema_ttl_seconds = 120.0
         self._persist = persist
         self._seq = 0
         self._sources: list[SourceConfig] = []
@@ -160,6 +169,21 @@ class ConnectionManager:
             ]
         )
 
+    def invalidate_schema_cache(self, source_type: str | None = None) -> None:
+        """Clear cached schemas (called when sources change or TTL expires)."""
+        with self._schema_lock:
+            if source_type is None:
+                self._schema_cache.clear()
+            else:
+                stale = [k for k in self._schema_cache if k[0] == source_type]
+                for k in stale:
+                    del self._schema_cache[k]
+        if self._persist:
+            try:
+                invalidate_semantic_cache()
+            except Exception:
+                pass
+
     def clear_all(self) -> None:
         """Reset all registered sources (primarily used by test fixtures)."""
         with self._lock:
@@ -174,6 +198,8 @@ class ConnectionManager:
             self._state.vector_ro_uri = ""
             self._state.vector_table_name = "datasentinel_embeddings"
             self._persist_locked()
+        self.invalidate_schema_cache()
+        clear_engine_cache()
 
     def _sync_legacy_state_locked(self) -> None:
         """Keep legacy single-slot ActiveConnections synced to primary/included sources."""
@@ -285,9 +311,10 @@ class ConnectionManager:
         with self._lock:
             for src in self._sources:
                 if src.id == source_id:
-                    src.included = bool(included)
+                    src.included = included
                     self._sync_legacy_state_locked()
                     self._persist_locked()
+                    self.invalidate_schema_cache()
                     return self._serialize_source(src)
         raise ValueError(f"Source '{source_id}' not found.")
 
@@ -300,7 +327,10 @@ class ConnectionManager:
             if removed:
                 self._sync_legacy_state_locked()
                 self._persist_locked()
-            return removed
+        if removed:
+            self.invalidate_schema_cache()
+            clear_engine_cache()
+        return removed
 
     def clear_source_type(self, source_type: str) -> int:
         """Disconnect all registered sources for a given type."""
@@ -311,7 +341,11 @@ class ConnectionManager:
             if removed:
                 self._sync_legacy_state_locked()
                 self._persist_locked()
-            return removed
+        if removed:
+            self.invalidate_schema_cache(source_type)
+            if source_type == "structured":
+                clear_engine_cache()
+        return removed
 
     def _serialize_source(self, src: SourceConfig) -> dict[str, Any]:
         if src.source_type == "structured":
@@ -408,7 +442,7 @@ class ConnectionManager:
             if existing is not None:
                 existing.name = clean_name
                 existing.department = clean_dept
-                existing.included = bool(included)
+                existing.included = included
                 entry = existing
             else:
                 entry = SourceConfig(
@@ -417,11 +451,13 @@ class ConnectionManager:
                     name=clean_name,
                     department=clean_dept,
                     uri=clean_uri,
-                    included=bool(included),
+                    included=included,
                 )
                 self._sources.append(entry)
             self._sync_legacy_state_locked()
             self._persist_locked()
+        self.invalidate_schema_cache("structured")
+        clear_engine_cache()
         return {
             **check,
             "id": entry.id,
@@ -458,7 +494,7 @@ class ConnectionManager:
             if existing is not None:
                 existing.name = clean_name
                 existing.department = clean_dept
-                existing.included = bool(included)
+                existing.included = included
                 entry = existing
             else:
                 entry = SourceConfig(
@@ -467,11 +503,12 @@ class ConnectionManager:
                     name=clean_name,
                     department=clean_dept,
                     uri=clean_uri,
-                    included=bool(included),
+                    included=included,
                 )
                 self._sources.append(entry)
             self._sync_legacy_state_locked()
             self._persist_locked()
+        self.invalidate_schema_cache("semi_structured")
         return {
             **check,
             "id": entry.id,
@@ -519,7 +556,7 @@ class ConnectionManager:
                 existing.name = clean_name
                 existing.department = clean_dept
                 existing.ro_uri = clean_ro
-                existing.included = bool(included)
+                existing.included = included
                 entry = existing
             else:
                 entry = SourceConfig(
@@ -530,7 +567,7 @@ class ConnectionManager:
                     uri=clean_write,
                     ro_uri=clean_ro,
                     table_name=clean_table,
-                    included=bool(included),
+                    included=included,
                 )
                 self._sources.append(entry)
             self._sync_legacy_state_locked()
@@ -709,23 +746,41 @@ class ConnectionManager:
         src = self.get_source("structured", source_id=source_id)
         if not src:
             raise ValueError("No external Structured source is connected.")
-        return {
+        cache_key = ("structured", src.id, src.uri)
+        now = time.monotonic()
+        with self._schema_lock:
+            cached = self._schema_cache.get(cache_key)
+            if cached and (now - cached[0]) < self._schema_ttl_seconds:
+                return dict(cached[1])
+        schema_data = {
             "source_id": src.id,
             "name": src.name,
             "department": src.department,
             **get_structured_schema(src.uri),
         }
+        with self._schema_lock:
+            self._schema_cache[cache_key] = (time.monotonic(), schema_data)
+        return dict(schema_data)
 
     def semi_structured_schema(self, source_id: str | None = None) -> dict[str, Any]:
         src = self.get_source("semi_structured", source_id=source_id)
         if not src:
             raise ValueError("No external Semi-Structured source is connected.")
-        return {
+        cache_key = ("semi_structured", src.id, src.uri)
+        now = time.monotonic()
+        with self._schema_lock:
+            cached = self._schema_cache.get(cache_key)
+            if cached and (now - cached[0]) < self._schema_ttl_seconds:
+                return dict(cached[1])
+        schema_data = {
             "source_id": src.id,
             "name": src.name,
             "department": src.department,
             **get_semi_structured_schema(src.uri),
         }
+        with self._schema_lock:
+            self._schema_cache[cache_key] = (time.monotonic(), schema_data)
+        return dict(schema_data)
 
     def preview_structured(
         self,

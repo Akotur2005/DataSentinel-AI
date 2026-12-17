@@ -4,6 +4,7 @@ from typing import Any
 
 from sqlalchemy import inspect, text
 
+from datasentinel.config import resolve_container_uri
 from datasentinel.db.structured import create_structured_engine, detect_dialect, mask_uri
 
 DEFAULT_VECTOR_SIZE = 384
@@ -11,7 +12,7 @@ DEFAULT_VECTOR_SIZE = 384
 
 def normalize_pg_psycopg_uri(uri: str) -> str:
     """Normalize PostgreSQL URI to standard postgresql:// for psycopg.connect()."""
-    cleaned = uri.strip()
+    cleaned = resolve_container_uri(uri)
     if cleaned.startswith("postgresql+psycopg://"):
         return "postgresql://" + cleaned[len("postgresql+psycopg://") :]
     if cleaned.startswith("postgres://"):
@@ -21,7 +22,7 @@ def normalize_pg_psycopg_uri(uri: str) -> str:
 
 def normalize_pg_sqlalchemy_uri(uri: str) -> str:
     """Normalize PostgreSQL URI to postgresql+psycopg:// for SQLAlchemy."""
-    cleaned = uri.strip()
+    cleaned = resolve_container_uri(uri)
     if cleaned.startswith("postgres://"):
         return "postgresql+psycopg://" + cleaned[len("postgres://") :]
     if cleaned.startswith("postgresql://"):

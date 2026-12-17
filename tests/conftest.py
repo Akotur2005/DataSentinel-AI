@@ -20,11 +20,16 @@ def _isolate_test_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("LLM_API_KEY", "")
     monkeypatch.setenv("OPENAI_API_KEY", "")
     monkeypatch.setenv("GEMINI_API_KEY", "")
+    monkeypatch.setenv("GROQ_API_KEY", "")
     get_settings.cache_clear()
 
     # Reset singleton managers to clean defaults for every test
     llm_mgr = get_llm_manager()
-    llm_mgr.configure(provider="openai", model="gpt-4o-mini", api_key="", base_url="")
+    with llm_mgr._lock:
+        for k in llm_mgr._provider_keys:
+            llm_mgr._provider_keys[k] = ""
+        llm_mgr._auto_failover = False
+    llm_mgr.configure(provider="openai", model="gpt-4o-mini", api_key="", base_url="", auto_failover=False)
     llm_mgr._config.api_key = ""
 
     conn_mgr = get_connection_manager()

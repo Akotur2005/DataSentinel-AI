@@ -91,3 +91,74 @@ def test_phase2_llm_unsafe_output_still_blocked(
     result = pipeline.answer_sql_question("Clear out old items")
     assert result["status"] == "blocked"
     assert result["validation"]["approved"] is False
+
+
+def test_llm_manager_per_provider_keys_and_auto_failover(monkeypatch: pytest.MonkeyPatch) -> None:
+    import datasentinel.llm.client as llm_mod
+
+    mgr = LLMManager()
+    mgr.configure(provider="gemini", model="gemini-2.5-flash", api_key="AIzaTestKey1111", auto_failover=True)
+    mgr.configure(provider="groq", model="llama-3.3-70b-versatile", api_key="gskTestKey2222", auto_failover=True)
+
+    # Switching back without api_key preserves each provider's own stored key
+    info_gem = mgr.configure(provider="gemini")
+    assert info_gem["masked_api_key"] == "AIza...1111"
+    info_groq = mgr.configure(provider="groq")
+    assert info_groq["masked_api_key"] == "gskT...2222"
+
+    seen_providers: list[str] = []
+
+    def fake_invoke(cfg, system_prompt: str, user_prompt: str) -> str:
+        seen_providers.append(cfg.provider)
+        if cfg.provider == "groq":
+            raise RuntimeError("429 Too Many Requests")
+        if cfg.provider == "gemini":
+            return "FAILOVER_GEMINI_OK"
+        raise RuntimeError("unreachable")
+
+    monkeypatch.setattr(llm_mod, "_invoke_with_config", fake_invoke)
+
+    reply = mgr.invoke_text("sys", "usr")
+    assert reply == "FAILOVER_GEMINI_OK"
+    assert seen_providers[:2] == ["groq", "gemini"]
+    desc = mgr.describe()
+    assert desc["last_used_provider"] == "gemini"
+    assert "groq failed" in desc["last_failover_note"]
+
+
+def test_fastapi_llm_switcher_and_test_endpoints(monkeypatch: pytest.MonkeyPatch) -> None:
+    from fastapi.testclient import TestClient
+
+    import datasentinel.llm.client as llm_mod
+    from datasentinel.api.main import app
+
+    monkeypatch.setattr(llm_mod, "_invoke_with_config", lambda cfg, system_prompt, user_prompt: "OK")
+    mgr = llm_mod.get_llm_manager()
+    prev = mgr.get_config()
+
+    try:
+        client = TestClient(app)
+        status_res = client.get("/api/v1/llm")
+        assert status_res.status_code == 200
+        assert "available_providers" in status_res.json()
+
+        cfg_res = client.post(
+            "/api/v1/llm",
+            json={"provider": "groq", "model": "llama-3.3-70b-versatile", "api_key": "gskMockKey9999", "auto_failover": True},
+        )
+        assert cfg_res.status_code == 200
+        assert cfg_res.json()["provider"] == "groq"
+        assert cfg_res.json()["auto_failover"] is True
+
+        probe_res = client.post("/api/v1/llm/test", json={"provider": "ollama"})
+        assert probe_res.status_code == 200
+        assert probe_res.json()["connected"] is True
+        assert probe_res.json()["provider"] == "ollama"
+    finally:
+        mgr.configure(
+            provider=prev.provider,
+            model=prev.model,
+            api_key=prev.api_key,
+            base_url=prev.base_url,
+            temperature=prev.temperature,
+        )

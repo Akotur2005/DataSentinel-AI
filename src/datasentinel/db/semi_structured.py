@@ -15,6 +15,8 @@ from urllib.parse import urlparse
 
 from pymongo import MongoClient
 
+from datasentinel.config import resolve_container_uri
+
 
 def _serialize_doc(value: Any) -> Any:
     if isinstance(value, dict):
@@ -95,7 +97,7 @@ def _create_mongo_client(uri: str, timeout_ms: int = 5000) -> MongoClient:
         raise ValueError(
             "URI contains placeholder brackets (<...>). Replace them with your real credentials and host, or use json://C:/path/to/folder."
         )
-    return MongoClient(uri, serverSelectionTimeoutMS=timeout_ms)
+    return MongoClient(resolve_container_uri(uri), serverSelectionTimeoutMS=timeout_ms)
 
 
 def _infer_fields(docs: list[dict[str, Any]]) -> list[dict[str, str]]:

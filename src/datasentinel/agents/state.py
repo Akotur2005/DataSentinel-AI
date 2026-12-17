@@ -8,6 +8,7 @@ class AgentState(TypedDict, total=False):
 
     question: str
     target_hint: str
+    department: str
     route: str  # "admin" | "data" | "no_sources"
     pending_tasks: list[Any]  # ordered queue of source task dicts
     current_task: Any
@@ -43,10 +44,19 @@ class AgentState(TypedDict, total=False):
 
     # Final output fields
     answer: str
+    trust_report: dict[str, Any]
     sources: list[dict[str, Any]]
     agent_trace: list[dict[str, Any]]
     step_count: int
     max_steps: int
+
+    # Business glossary, follow-up memory & semantic cache metadata
+    glossary_context: str
+    glossary_terms: list[dict[str, Any]]
+    session_id: str
+    conversation_history: list[dict[str, Any]]
+    followup_used: bool
+    cache_hit: bool
 
 
 def add_trace(

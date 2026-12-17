@@ -74,3 +74,24 @@ def test_plug_and_play_structured_and_semi_structured(tmp_path: Path) -> None:
     assert conns["structured"]["source_count"] == 1
     assert conns["semi_structured"]["source_count"] == 1
     assert conns["structured"]["sources"][0]["name"] == "Custom Warehouse SQL"
+
+
+def test_resolve_container_uri_rewrites_localhost_only_in_container(monkeypatch) -> None:
+    from datasentinel.config import resolve_container_uri
+
+    monkeypatch.setenv("DOCKER_CONTAINER", "1")
+    assert (
+        resolve_container_uri("mongodb://user:p%40ss@localhost:27017/sales")
+        == "mongodb://user:p%40ss@host.docker.internal:27017/sales"
+    )
+    assert (
+        resolve_container_uri("postgresql+psycopg://postgres:secret@127.0.0.1:5432/vec")
+        == "postgresql+psycopg://postgres:secret@host.docker.internal:5432/vec"
+    )
+    assert resolve_container_uri("mysql://relational.fel.cvut.cz:3306/sales") == "mysql://relational.fel.cvut.cz:3306/sales"
+    assert resolve_container_uri("sqlite:///data/test.db") == "sqlite:///data/test.db"
+    assert resolve_container_uri("json://C:/tmp/semi") == "json://C:/tmp/semi"
+
+    monkeypatch.delenv("DOCKER_CONTAINER", raising=False)
+    monkeypatch.setattr("datasentinel.config.os.path.exists", lambda _p: False)
+    assert resolve_container_uri("mongodb://localhost:27017/sales") == "mongodb://localhost:27017/sales"

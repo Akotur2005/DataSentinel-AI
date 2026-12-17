@@ -1,0 +1,49 @@
+name: DataSentinel AI Self-Evaluation & CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+
+jobs:
+  backend-eval-and-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install backend dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install --no-deps -e .
+
+      - name: Run full pytest suite (including 30-Q eval, 34-attack matrix & trust verifier)
+        run: pytest -v
+
+      - name: Run self-evaluation regression gate
+        run: python -c "from datasentinel.evaluation import run_full_self_evaluation; r = run_full_self_evaluation(trigger='ci', persist=False); print(r['answer_accuracy_pct'], r['source_routing_pct'], r['attack_block_rate_pct']); assert r['answer_accuracy_pct'] == 100.0 and r['source_routing_pct'] == 100.0 and r['attack_block_rate_pct'] == 100.0"
+
+  frontend-build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Node 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: "npm"
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Build React workspace
+        working-directory: frontend
+        run: |
+          npm ci
+          npm run build

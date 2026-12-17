@@ -130,8 +130,13 @@ def _analyze_metric(
     if len(vals) >= 2 and vals[0] != 0:
         kpi["first_to_last_pct"] = round(((vals[-1] - vals[0]) / abs(vals[0])) * 100, 2)
 
-    # 1. Trend & Slope Pattern
-    if len(vals) >= 4:
+    # 1. Trend & Slope Pattern (avoid calling ranked ORDER BY DESC tables a "decreasing trend")
+    is_time_col = bool(
+        label_col
+        and any(k in label_col.lower() for k in ("date", "month", "week", "year", "time", "period", "quarter"))
+    )
+    is_ranked_desc = len(vals) >= 3 and all(vals[i] >= vals[i + 1] for i in range(len(vals) - 1))
+    if len(vals) >= 4 and (is_time_col or not is_ranked_desc):
         half = len(vals) // 2
         first_avg = mean(vals[:half])
         second_avg = mean(vals[half:])
@@ -167,15 +172,51 @@ def _analyze_metric(
                 }
             )
 
-    # 2. Pareto / Top Concentration Pattern (require >= 5 items so LIMIT 3 queries aren't flagged 100%)
+    # 1b. Leader vs Runner-Up Lead Gap (for ranked comparisons)
+    if len(sorted_pairs) >= 2 and sorted_pairs[1][1] > 0:
+        second_lbl, second_val = sorted_pairs[1]
+        lead_ratio = round(top_val / second_val, 2)
+        lead_gap_pct = round(((top_val - second_val) / abs(second_val)) * 100, 1)
+        kpi["lead_gap"] = {
+            "leader": top_lbl,
+            "leader_value": round(top_val, 2),
+            "runner_up": second_lbl,
+            "runner_up_value": round(second_val, 2),
+            "lead_ratio_x": lead_ratio,
+            "lead_gap_pct": lead_gap_pct,
+        }
+        if lead_gap_pct >= 40:
+            patterns.append(
+                {
+                    "kind": "dominance",
+                    "severity": "info",
+                    "metric": col,
+                    "title": f"Strong leader gap in {col}: {top_lbl} ({lead_ratio}x #2)",
+                    "detail": (
+                        f"{top_lbl} ({top_val:,.2f}) leads runner-up {second_lbl} ({second_val:,.2f}) "
+                        f"by +{lead_gap_pct}%."
+                    ),
+                }
+            )
+
+    # 2. Pareto / Top Concentration Pattern + HHI index
     if total > 0 and len(sorted_pairs) >= 5 and all(v >= 0 for _, v in sorted_pairs):
         top1_share = round((top_val / total) * 100, 1)
         top3_names = [lbl for lbl, _ in sorted_pairs[:3]]
         top3_share = round((sum(v for _, v in sorted_pairs[:3]) / total) * 100, 1)
-        level = "high" if top1_share >= 45 or top3_share >= 75 else "moderate" if top3_share >= 50 else "balanced"
+        hhi = round(sum(((v / total) * 100) ** 2 for _, v in sorted_pairs))
+        level = (
+            "high"
+            if top1_share >= 45 or top3_share >= 75 or hhi >= 2500
+            else "moderate"
+            if top3_share >= 50 or hhi >= 1500
+            else "balanced"
+        )
         kpi["pareto"] = {
             "top1_share_pct": top1_share,
             "top3_share_pct": top3_share,
+            "top3_labels": top3_names,
+            "hhi": hhi,
             "concentration": level,
         }
         if level in {"high", "moderate"}:
@@ -184,7 +225,7 @@ def _analyze_metric(
                     "kind": "concentration",
                     "severity": "warn" if level == "high" else "info",
                     "metric": col,
-                    "title": f"{level.title()} Pareto concentration on {col}",
+                    "title": f"{level.title()} Pareto concentration on {col} (HHI {hhi})",
                     "detail": (
                         f"Top 1 ({top_lbl}) holds {top1_share}% and top 3 ({', '.join(top3_names)}) "
                         f"account for {top3_share}% of total {col}."
@@ -357,6 +398,163 @@ def _extract_text_themes(hits: list[dict[str, Any]]) -> list[str]:
     return [f"{k} ({v} hit{'s' if v > 1 else ''})" for k, v in sorted(counts.items(), key=lambda x: -x[1])]
 
 
+def _build_decisions(
+    layer_summaries: dict[str, Any],
+    all_hits: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Synthesize actionable business decisions from KPIs, Pareto, outliers, correlations, and cross-DB totals."""
+    decisions: list[dict[str, Any]] = []
+    decision_patterns: list[dict[str, Any]] = []
+
+    tabular_totals: list[tuple[str, str, float]] = []
+    for layer in layer_summaries.values():
+        src = layer.get("source", "Source")
+        kpis = layer.get("numeric_kpis", {}) or {}
+        if layer.get("source_type") in {"structured", "semi_structured"} and kpis:
+            primary_col, primary_kpi = next(iter(kpis.items()))
+            tabular_totals.append((src, primary_col, float(primary_kpi.get("sum", 0.0))))
+
+            pareto = primary_kpi.get("pareto")
+            if pareto and pareto.get("concentration") == "high":
+                top_name = (primary_kpi.get("top_item") or {}).get("label", "Top item")
+                runners = [lbl for lbl in (pareto.get("top3_labels") or [])[1:3]]
+                runners_txt = ", ".join(runners) if runners else "secondary items"
+                dec = (
+                    f"Diversify dependency on {top_name} ({pareto['top1_share_pct']}% of {primary_col}, HHI {pareto.get('hhi', 0)}): "
+                    f"protect stock/retention for {top_name} while running targeted promotions on {runners_txt}."
+                )
+                decisions.append(
+                    {
+                        "priority": "high",
+                        "source": src,
+                        "category": "Concentration Risk",
+                        "decision": dec,
+                        "metric": primary_col,
+                    }
+                )
+                decision_patterns.append(
+                    {
+                        "source": src,
+                        "kind": "decision",
+                        "severity": "warn",
+                        "metric": primary_col,
+                        "title": f"Decision — De-risk concentration on {top_name}",
+                        "detail": dec,
+                    }
+                )
+
+            outliers = primary_kpi.get("outliers") or []
+            if outliers:
+                top_out = outliers[0]
+                dec = (
+                    f"Audit & replicate outlier '{top_out['label']}' ({top_out['value']:,.2f}, "
+                    f"{top_out['vs_median_x']}x median): verify whether driven by repeatable demand or a one-off bulk order before forecasting."
+                )
+                decisions.append(
+                    {
+                        "priority": "medium",
+                        "source": src,
+                        "category": "Outlier Action",
+                        "decision": dec,
+                        "metric": primary_col,
+                    }
+                )
+                decision_patterns.append(
+                    {
+                        "source": src,
+                        "kind": "decision",
+                        "severity": "info",
+                        "metric": primary_col,
+                        "title": f"Decision — Audit & replicate {top_out['label']}",
+                        "detail": dec,
+                    }
+                )
+
+            lead_gap = primary_kpi.get("lead_gap")
+            if lead_gap and lead_gap.get("lead_gap_pct", 0) >= 60 and not outliers:
+                dec = (
+                    f"Bundle or cross-sell runner-up '{lead_gap['runner_up']}' with leader '{lead_gap['leader']}' "
+                    f"to lift mid-tier conversion and narrow the +{lead_gap['lead_gap_pct']}% lead gap."
+                )
+                decisions.append(
+                    {
+                        "priority": "medium",
+                        "source": src,
+                        "category": "Portfolio Growth",
+                        "decision": dec,
+                        "metric": primary_col,
+                    }
+                )
+
+            for corr in layer.get("correlations") or []:
+                if corr.get("strength") == "strong":
+                    dec = (
+                        f"Use {corr['col_a']} as a direct lever for {corr['col_b']} (Pearson r={corr['pearson_r']}): "
+                        f"changing {corr['col_a']} reliably moves {corr['col_b']}."
+                    )
+                    decisions.append(
+                        {
+                            "priority": "medium",
+                            "source": src,
+                            "category": "Operational Lever",
+                            "decision": dec,
+                            "metric": f"{corr['col_a']} vs {corr['col_b']}",
+                        }
+                    )
+                    break
+
+    if len(tabular_totals) >= 2:
+        ranked = sorted(tabular_totals, key=lambda x: x[2], reverse=True)
+        grand_total = sum(x[2] for x in ranked if x[2] > 0)
+        top_src, top_col, top_sum = ranked[0]
+        low_src, low_col, low_sum = ranked[-1]
+        share_pct = round((top_sum / grand_total) * 100, 1) if grand_total > 0 else 0.0
+        dec = (
+            f"Allocate primary focus to {top_src} ({top_col}: {top_sum:,.2f}, {share_pct}% of combined queried volume) "
+            f"and benchmark under-performing channels against {low_src} ({low_col}: {low_sum:,.2f})."
+        )
+        decisions.insert(
+            0,
+            {
+                "priority": "high",
+                "source": "Cross-Source",
+                "category": "Resource Allocation",
+                "decision": dec,
+                "metric": top_col,
+            },
+        )
+        decision_patterns.insert(
+            0,
+            {
+                "source": "Cross-Source",
+                "kind": "decision",
+                "severity": "ok",
+                "metric": "allocation",
+                "title": f"Executive Decision — Prioritize {top_src} ({share_pct}% share)",
+                "detail": dec,
+            },
+        )
+
+    if tabular_totals and all_hits:
+        themes = _extract_text_themes(all_hits)
+        if themes:
+            dec = (
+                f"Align quantitative top performers with unstructured customer evidence ({', '.join(themes)}) "
+                "to confirm high-revenue items don't carry hidden fulfillment or refund complaints."
+            )
+            decisions.append(
+                {
+                    "priority": "info",
+                    "source": "Unstructured + Tabular",
+                    "category": "Customer Experience Check",
+                    "decision": dec,
+                    "metric": "semantic_themes",
+                }
+            )
+
+    return decisions[:8], decision_patterns[:6]
+
+
 def analytics_node(state: AgentState) -> dict[str, Any]:
     """Analyze retrieved results and judge statistical/cross-source patterns."""
     db_results = state.get("db_results", {})
@@ -439,10 +637,16 @@ def analytics_node(state: AgentState) -> dict[str, Any]:
                 f"Unstructured evidence complements quantitative metrics with themes: {', '.join(themes)}."
             )
 
+    decisions, decision_patterns = _build_decisions(layer_summaries, all_hits)
+    all_patterns = decision_patterns + all_patterns
+    if decisions:
+        cross_source_findings.append(f"Primary Decision: {decisions[0]['decision']}")
+
     analytics_summary = {
         "layers": layer_summaries,
         "text_highlights": text_highlights,
         "patterns": all_patterns,
+        "decisions": decisions,
         "cross_source_findings": cross_source_findings,
     }
 

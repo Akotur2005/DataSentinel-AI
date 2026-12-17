@@ -62,25 +62,62 @@ def visualization_node(state: AgentState) -> dict[str, Any]:
     chart_sources: list[str] = []
 
     for key, layer_data in db_results.items():
-        if layer_data.get("source_type") not in {"structured", "semi_structured"} and key not in {
-            "structured",
-            "semi_structured",
-        }:
-            continue
-        rows = layer_data.get("rows", [])
+        stype = layer_data.get("source_type") or (key if key in {"structured", "semi_structured", "unstructured"} else "")
         label = layer_data.get("display_name") or layer_data.get("source_name") or key
         title = f"{label}: {state.get('question', 'Analysis Chart')[:55]}"
+
+        if stype in {"structured", "semi_structured"}:
+            rows = layer_data.get("rows", [])
+        elif stype == "unstructured":
+            hits = layer_data.get("hits", []) or []
+            rows = [
+                {
+                    "Document": str(h.get("title") or h.get("source_doc_id") or f"Doc {i + 1}")[:48],
+                    "RelevancePct": round(max(0.0, (1.0 - float(h.get("score") or 0.0)) * 100.0), 1),
+                }
+                for i, h in enumerate(hits)
+            ]
+        else:
+            continue
+
         spec = _build_plotly_spec(rows, title=title)
         if spec is not None:
             charts.append(
                 {
                     "source_id": layer_data.get("source_id", key),
-                    "source_type": layer_data.get("source_type", ""),
+                    "source_type": stype,
                     "source_name": label,
                     **spec,
                 }
             )
             chart_sources.append(label)
+
+    tabular_charts = [c for c in charts if c.get("source_type") in {"structured", "semi_structured"}]
+    if len(tabular_charts) >= 2:
+        summary_rows = [
+            {
+                "Source": c.get("source_name", "Source"),
+                "PrimaryMetricTotal": round(
+                    sum(float(v) for v in (c.get("data", [{}])[0].get("y") or []) if _is_number(v)),
+                    2,
+                ),
+            }
+            for c in tabular_charts
+        ]
+        inter_spec = _build_plotly_spec(
+            summary_rows,
+            title="Cross-Source Interconnection: Combined Comparison",
+        )
+        if inter_spec is not None:
+            charts.append(
+                {
+                    "source_id": "cross-source-interconnection",
+                    "source_type": "cross_source",
+                    "source_name": "Cross-Source Interconnection",
+                    **inter_spec,
+                }
+            )
+            chart_sources.append("Cross-Source Interconnection")
 
     chart_spec = charts[0] if charts else None
 

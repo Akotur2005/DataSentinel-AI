@@ -82,6 +82,8 @@ def _generate_semi_query_with_llm(
     schema_info: dict[str, Any],
     previous_query: dict[str, Any] | None = None,
     error_feedback: str | None = None,
+    glossary_context: str = "",
+    conversation_context: str = "",
 ) -> dict[str, Any]:
     """Use the configured LangChain LLM to produce a JSON semi-structured query specification."""
     llm = get_llm_manager()
@@ -101,11 +103,18 @@ def _generate_semi_query_with_llm(
         '  "pipeline": [ ... ],          // required for aggregate; allowed stages: $match, $project, $group, $sort, $limit, $unwind, $count, $addFields\n'
         '  "limit": 50                   // integer <= 100 for find\n'
         '}\n'
-        "Strict rules: NEVER use $where, $function, $accumulator, $out, $merge, or write operations.\n\n"
+        "Strict rules:\n"
+        "- NEVER use $where, $function, $accumulator, $out, $merge, or write operations.\n"
+        "- NEVER filter fields like storeLocation or customer using database/source names mentioned in the prompt (e.g., 'Sales Warehouse', 'Northwind', 'ClassicModels', 'GIT SS', 'Sales Vector Store').\n"
+        "- When asked for top N products/customers/projects/cities OR comparisons (even if the prompt also asks which single item is 'worst'/'highest'/'spiked'), ALWAYS group by the entity field (never `\"_id\": null`) and return multi-document rows (`\"$limit\": 5` or `\"$limit\": 10`, NEVER `\"$limit\": 1`) so results can be charted.\n\n"
         f"{schema_text}"
     )
+    if glossary_context:
+        system_prompt += f"\n\n{glossary_context}"
 
     user_prompt = f"User question: {question}"
+    if conversation_context:
+        user_prompt = f"{conversation_context}\n\n{user_prompt}"
     if error_feedback:
         user_prompt += (
             f"\n\nYour previous query failed:\n{json.dumps(previous_query)}\n"
@@ -237,6 +246,8 @@ def generate_semi_query(
     schema_info: dict[str, Any],
     previous_query: dict[str, Any] | None = None,
     error_feedback: str | None = None,
+    glossary_context: str = "",
+    conversation_context: str = "",
 ) -> tuple[dict[str, Any], str]:
     """Generate a semi-structured query spec via LLM or schema-aware fallback."""
     q = question.strip()
@@ -253,6 +264,8 @@ def generate_semi_query(
                 schema_info=schema_info,
                 previous_query=previous_query,
                 error_feedback=error_feedback,
+                glossary_context=glossary_context,
+                conversation_context=conversation_context,
             )
             return spec, "llm"
         except Exception:

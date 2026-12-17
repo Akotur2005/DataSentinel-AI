@@ -481,4 +481,366 @@ def test_supervisor_llm_completeness_check_and_loop_with_limit(
     assert len(loop_steps) == 2
 
 
+def test_unreachable_timeout_source_skipped_gracefully(tmp_path: Path, monkeypatch) -> None:
+    """Offline/timed-out databases (e.g. relational.fel.cvut.cz) must be skipped instead of crashing."""
+    healthy_path = tmp_path / "healthy_sales.db"
+    conn = sqlite3.connect(healthy_path)
+    conn.execute("CREATE TABLE orders (id INTEGER PRIMARY KEY, region TEXT, revenue REAL)")
+    conn.executemany(
+        "INSERT INTO orders (region, revenue) VALUES (?, ?)",
+        [("North", 4200.0), ("South", 3100.0)],
+    )
+    conn.commit()
+    conn.close()
+
+    offline_placeholder = tmp_path / "offline_placeholder.db"
+    sqlite3.connect(offline_placeholder).close()
+
+    mgr = get_connection_manager()
+    healthy_src = mgr.set_structured(
+        "Healthy Sales DB", f"sqlite:///{healthy_path.as_posix()}", department="Sales"
+    )
+    offline_src = mgr.set_structured(
+        "Offline Remote MySQL", f"sqlite:///{offline_placeholder.as_posix()}", department="Sales"
+    )
+
+    orig_structured_schema = mgr.structured_schema
+
+    def fake_structured_schema(source_id: str | None = None):
+        if source_id == offline_src["id"]:
+            raise TimeoutError(
+                "Can't connect to MySQL server on 'relational.fel.cvut.cz' (timed out)"
+            )
+        return orig_structured_schema(source_id=source_id)
+
+    monkeypatch.setattr(mgr, "structured_schema", fake_structured_schema)
+
+    res = run_multi_agent_workflow("Compare overall revenue across all sources", target_hint="auto")
+    assert res["status"] == "executed"
+    assert any(s["source_id"] == healthy_src["id"] for s in res["source_results"])
+    assert any(
+        e.get("id") == offline_src["id"] and "unreachable" in str(e.get("exclude_reason", "")).lower()
+        for e in res["excluded_sources"]
+    )
+
+    # All connected sources offline -> clean structured response listing skipped sources, no crash
+    mgr.remove_source(healthy_src["id"])
+    all_offline_res = run_multi_agent_workflow("Show revenue overall", target_hint="structured")
+    assert all_offline_res["status"] in {"failed", "executed", "no_results"}
+    assert any(
+        e.get("id") == offline_src["id"] and "unreachable" in str(e.get("exclude_reason", "")).lower()
+        for e in all_offline_res["excluded_sources"]
+    )
+    assert "Offline Remote MySQL" in all_offline_res["answer"]
+
+
+def test_parallel_multi_source_execution_runs_concurrently(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Multi-source queries must prepare, validate, and run sources concurrently in parallel_execute."""
+    from threading import Lock
+    from typing import Any
+    import time
+
+    mgr = get_connection_manager()
+    src_ids: list[str] = []
+    for idx, dept in enumerate(("Sales", "Finance", "Support"), start=1):
+        p = tmp_path / f"par_{idx}.db"
+        conn = sqlite3.connect(p)
+        conn.execute("CREATE TABLE metrics (id INTEGER PRIMARY KEY, label TEXT, amount REAL)")
+        conn.execute("INSERT INTO metrics (label, amount) VALUES (?, ?)", (dept, 100.0 * idx))
+        conn.commit()
+        conn.close()
+        res = mgr.set_structured(f"DB {dept}", f"sqlite:///{p.as_posix()}", department=dept)
+        src_ids.append(res["id"])
+
+    orig_execute_sql = mgr.execute_sql
+    lock = Lock()
+    concurrency: dict[str, Any] = {"active": 0, "peak": 0, "first_start": None, "last_end": None}
+
+    def slow_execute_sql(sql: str, timeout_ms: int = 5000, source_id: str | None = None):
+        now = time.perf_counter()
+        with lock:
+            concurrency["active"] += 1
+            concurrency["peak"] = max(concurrency["peak"], concurrency["active"])
+            if concurrency["first_start"] is None:
+                concurrency["first_start"] = now
+        try:
+            time.sleep(0.30)
+            return orig_execute_sql(sql, timeout_ms=timeout_ms, source_id=source_id)
+        finally:
+            done = time.perf_counter()
+            with lock:
+                concurrency["active"] -= 1
+                concurrency["last_end"] = done
+
+    monkeypatch.setattr(mgr, "execute_sql", slow_execute_sql)
+
+    res = run_multi_agent_workflow("Compare totals across all sources", target_hint="auto")
+
+    assert res["status"] == "executed"
+    assert {s["source_id"] for s in res["source_results"]} == set(src_ids)
+    # Verify genuine concurrent overlap (>= 2 active simultaneously) and concurrent window < 3 x 0.30s
+    assert concurrency["peak"] >= 2
+    assert concurrency["first_start"] is not None and concurrency["last_end"] is not None
+    exec_window = concurrency["last_end"] - concurrency["first_start"]
+    assert exec_window < 0.65
+    actions = {step["action"] for step in res["agent_trace"]}
+    assert {"prepare_structured_sql", "validate_sql", "run_structured"}.issubset(actions)
+
+
+def test_schema_cache_ttl_and_invalidation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ConnectionManager.structured_schema caches schemas until invalidated or source list mutates."""
+    import datasentinel.db.manager as mgr_mod
+
+    p = tmp_path / "cached.db"
+    conn = sqlite3.connect(p)
+    conn.execute("CREATE TABLE orders (id INTEGER PRIMARY KEY, total REAL)")
+    conn.commit()
+    conn.close()
+
+    mgr = get_connection_manager()
+    src = mgr.set_structured("Cached DB", f"sqlite:///{p.as_posix()}", department="Sales")
+
+    calls = {"count": 0}
+    orig_get_schema = mgr_mod.get_structured_schema
+
+    def counted_get_schema(uri: str):
+        calls["count"] += 1
+        return orig_get_schema(uri)
+
+    monkeypatch.setattr(mgr_mod, "get_structured_schema", counted_get_schema)
+
+    s1 = mgr.structured_schema(source_id=src["id"])
+    s2 = mgr.structured_schema(source_id=src["id"])
+    assert calls["count"] == 1
+    assert s1["entities"] == s2["entities"]
+
+    mgr.invalidate_schema_cache()
+    mgr.structured_schema(source_id=src["id"])
+    assert calls["count"] == 2
+
+
+def test_llm_client_cache_and_gemini_no_think_config(monkeypatch: pytest.MonkeyPatch) -> None:
+    """LLM clients reuse pooled SDK instances and set thinking_budget=0 on Gemini 2.5 Flash."""
+    from types import SimpleNamespace
+    from typing import Any
+
+    import datasentinel.llm.client as llm_mod
+
+    llm_mod.clear_llm_client_cache()
+    g1 = llm_mod._get_gemini_client("test-key-1")
+    g2 = llm_mod._get_gemini_client("test-key-1")
+    assert g1 is g2
+
+    o1 = llm_mod._get_openai_client("groq", "test-key-1", "https://api.groq.com/openai/v1")
+    o2 = llm_mod._get_openai_client("groq", "test-key-1", "https://api.groq.com/openai/v1")
+    assert o1 is o2
+
+    captured: dict[str, Any] = {}
+
+    class _FakeModels:
+        def generate_content(self, **kwargs):
+            captured["kwargs"] = kwargs
+            return SimpleNamespace(text="SELECT 1")
+
+    fake_client = SimpleNamespace(models=_FakeModels())
+    monkeypatch.setattr(llm_mod, "_get_gemini_client", lambda api_key: fake_client)
+
+    cfg = llm_mod.LLMConfig(provider="gemini", model="gemini-2.5-flash", api_key="fake-key")
+    out = llm_mod._invoke_with_config(cfg, system_prompt="sys", user_prompt="usr")
+    assert out == "SELECT 1"
+    cfg_obj = captured["kwargs"]["config"]
+    assert getattr(cfg_obj.thinking_config, "thinking_budget", None) == 0
+    llm_mod.clear_llm_client_cache()
+
+
+def test_analytics_emits_decisions_lead_gap_and_hhi() -> None:
+    """Analytics node computes HHI, lead_gap, avoids false ranked trend, and emits decisions."""
+    from datasentinel.agents.analytics import analytics_node
+
+    state = {
+        "question": "Compare top products across sources",
+        "db_results": {
+            "sql-1": {
+                "source_type": "structured",
+                "display_name": "Sales Warehouse (sales)",
+                "rows": [
+                    {"ProductName": "Laptop Pro 16", "TotalRevenue": 80000},
+                    {"ProductName": "4K Monitor", "TotalRevenue": 15000},
+                    {"ProductName": "Chair", "TotalRevenue": 5000},
+                    {"ProductName": "Headset", "TotalRevenue": 2500},
+                    {"ProductName": "Mouse", "TotalRevenue": 1000},
+                ],
+            },
+            "semi-4": {
+                "source_type": "semi_structured",
+                "display_name": "GIT SS (Sales)",
+                "rows": [
+                    {"_id": "Laptop", "totalRevenue": 120000},
+                    {"_id": "Binder", "totalRevenue": 10000},
+                    {"_id": "Pens", "totalRevenue": 5000},
+                ],
+            },
+        },
+        "step_count": 1,
+        "agent_trace": [],
+    }
+
+    out = analytics_node(state)
+    summary = out["analytics_summary"]
+    sql_kpi = summary["layers"]["sql-1"]["numeric_kpis"]["TotalRevenue"]
+    assert "trend" not in sql_kpi  # Ranked DESC list should not emit a false downward time trend
+    assert sql_kpi["lead_gap"]["leader"] == "Laptop Pro 16"
+    assert sql_kpi["pareto"]["hhi"] >= 2500
+    assert len(summary["decisions"]) >= 2
+    assert any(p.get("kind") == "decision" for p in summary["patterns"])
+
+
+def test_department_section_isolation_in_workflow(tmp_path: Path) -> None:
+    """Passing department='finance' scopes workflow strictly to Finance without touching Sales."""
+    sales_db = tmp_path / "sales_sec.db"
+    fin_db = tmp_path / "fin_sec.db"
+    with sqlite3.connect(sales_db) as conn:
+        conn.execute("CREATE TABLE orders (id INTEGER PRIMARY KEY, item TEXT, revenue REAL)")
+        conn.execute("INSERT INTO orders VALUES (1, 'Laptop', 2000.0), (2, 'Mouse', 100.0)")
+        conn.commit()
+    with sqlite3.connect(fin_db) as conn:
+        conn.execute("CREATE TABLE expenses (id INTEGER PRIMARY KEY, team TEXT, spend REAL)")
+        conn.execute("INSERT INTO expenses VALUES (1, 'Cloud', 5400.0), (2, 'Payroll', 9200.0)")
+        conn.commit()
+
+    mgr = get_connection_manager()
+    mgr.set_structured("Sales DB", f"sqlite:///{sales_db.as_posix()}", department="Sales")
+    mgr.set_structured("Finance DB", f"sqlite:///{fin_db.as_posix()}", department="Finance")
+
+    res_fin = run_multi_agent_workflow("Compare metrics across all sources", target_hint="auto", department="finance")
+    assert res_fin["status"] == "executed"
+    queried_names = [s["source_name"] for s in res_fin["source_results"]]
+    assert queried_names == ["Finance DB"]
+    assert all(s.get("department", "").lower() == "finance" for s in res_fin["included_sources"])
+    assert res_fin["excluded_sources"] == []
+
+    res_sales = run_multi_agent_workflow("Compare metrics across all sources", target_hint="auto", department="Sales")
+    assert res_sales["status"] == "executed"
+    assert [s["source_name"] for s in res_sales["source_results"]] == ["Sales DB"]
+
+    from fastapi.testclient import TestClient
+    from datasentinel.api.main import app
+
+    client = TestClient(app)
+    fin_logs = client.get("/api/v1/logs?department=finance").json()
+    fin_metrics = client.get("/api/v1/metrics?department=finance").json()
+    hr_metrics = client.get("/api/v1/metrics?department=hr").json()
+    assert fin_logs["count"] >= 1
+    assert all((r.get("department") or "").lower() == "finance" for r in fin_logs["logs"])
+    assert fin_metrics["sources"]["total_connected"] == 1
+    assert fin_metrics["audit"]["total_queries"] >= 1
+    assert hr_metrics["sources"]["total_connected"] == 0
+    assert hr_metrics["audit"]["total_queries"] == 0
+
+
+def test_supervisor_explicit_all_sources_even_with_multiple_dept_mentions(tmp_path: Path) -> None:
+    """Explicit 'across all sources' must include every connected source even when 2+ dept names appear."""
+    from datasentinel.agents.supervisor import _plan_tasks
+
+    hr_db = tmp_path / "hr.db"
+    sup_db = tmp_path / "sup.db"
+    fin_db = tmp_path / "fin.db"
+    for p in (hr_db, sup_db, fin_db):
+        with sqlite3.connect(p) as conn:
+            conn.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, val REAL)")
+            conn.execute("INSERT INTO items VALUES (1, 10.0), (2, 20.0)")
+            conn.commit()
+
+    json_dir = tmp_path / "ops_tel"
+    json_dir.mkdir()
+    (json_dir / "events.json").write_text('[{"project_id": "PRJ-1", "delay": 5}]', encoding="utf-8")
+
+    mgr = get_connection_manager()
+    mgr.set_structured("HR Workforce", f"sqlite:///{hr_db.as_posix()}", department="23")
+    mgr.set_structured("Support Desk", f"sqlite:///{sup_db.as_posix()}", department="23")
+    mgr.set_structured("Finance Budgets", f"sqlite:///{fin_db.as_posix()}", department="23")
+    mgr.set_semi_structured("Ops Telemetry JSON", f"json://{json_dir.as_posix()}", department="23")
+
+    target_layer, tasks, mode, _ = _plan_tasks(
+        "Compare top 5 projects by spend, HR overtime, and support SLA breaches across all sources.",
+        target_hint="auto",
+        department="23",
+    )
+    assert mode == "deterministic"
+    assert len(tasks) == 4
+    assert target_layer == "data"
+    assert {s.name for s in tasks} == {"HR Workforce", "Support Desk", "Finance Budgets", "Ops Telemetry JSON"}
+
+    # Without explicit "all sources", naming two specific sources still narrows
+    _, narrow_tasks, _, _ = _plan_tasks(
+        "Compare HR Workforce and Support Desk across departments.",
+        target_hint="auto",
+        department="23",
+    )
+    assert {s.name for s in narrow_tasks} == {"HR Workforce", "Support Desk"}
+
+
+def test_visualization_includes_unstructured_relevance_chart() -> None:
+    """Visualization Agent emits a RelevancePct chart for unstructured hits without polluting tabular cross-source totals."""
+    from datasentinel.agents.visualization import visualization_node
+
+    state = {
+        "question": "Compare all sources",
+        "db_results": {
+            "sql-1": {
+                "source_id": "sql-1",
+                "source_type": "structured",
+                "display_name": "Finance Budgets (23)",
+                "rows": [
+                    {"project_id": "PRJ-1", "spend": 1000.0},
+                    {"project_id": "PRJ-2", "spend": 2000.0},
+                ],
+            },
+            "semi-1": {
+                "source_id": "semi-1",
+                "source_type": "semi_structured",
+                "display_name": "Ops Telemetry JSON (23)",
+                "rows": [
+                    {"project_id": "PRJ-1", "delay": 10},
+                    {"project_id": "PRJ-2", "delay": 25},
+                ],
+            },
+            "vec-1": {
+                "source_id": "vec-1",
+                "source_type": "unstructured",
+                "display_name": "Enterprise Incident Vector (23)",
+                "hits": [
+                    {"source_doc_id": "INC-104", "title": "PRJ-104 Root Cause", "score": 0.2},
+                    {"source_doc_id": "INC-102", "title": "PRJ-102 Overtime", "score": 0.4},
+                ],
+            },
+        },
+        "step_count": 1,
+        "agent_trace": [],
+    }
+
+    out = visualization_node(state)  # type: ignore[arg-type]
+    charts = out["charts"]
+    names = [c["source_name"] for c in charts]
+    assert "Finance Budgets (23)" in names
+    assert "Ops Telemetry JSON (23)" in names
+    assert "Enterprise Incident Vector (23)" in names
+    assert "Cross-Source Interconnection" in names
+    assert len(charts) == 4
+    vec_chart = next(c for c in charts if c["source_name"] == "Enterprise Incident Vector (23)")
+    assert vec_chart["data"][0]["y"] == [80.0, 60.0]
+    inter_chart = next(c for c in charts if c["source_name"] == "Cross-Source Interconnection")
+    assert inter_chart["data"][0]["x"] == ["Finance Budgets (23)", "Ops Telemetry JSON (23)"]
+
+
+
+
+
+
 

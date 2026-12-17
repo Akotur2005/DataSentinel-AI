@@ -2,11 +2,13 @@
 
 import json
 import sqlite3
+import subprocess
 import tempfile
 import time
+from collections.abc import Generator
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any
 from unittest.mock import MagicMock
 
 from datasentinel.agents import database as db_agent
@@ -118,7 +120,7 @@ EVALUATION_SUITE_30: list[dict[str, Any]] = [
 
 
 @contextmanager
-def isolated_eval_sandbox() -> Iterator[tuple[Path, dict[str, dict[str, Any]]]]:
+def isolated_eval_sandbox() -> Generator[tuple[Path, dict[str, dict[str, Any]]], None, None]:
     """Provision an isolated multi-department benchmark environment with deterministic mocks."""
     with tempfile.TemporaryDirectory(prefix="datasentinel_eval_", ignore_cleanup_errors=True) as tmp:
         tmp_path = Path(tmp)
@@ -133,7 +135,13 @@ def isolated_eval_sandbox() -> Iterator[tuple[Path, dict[str, dict[str, Any]]]]:
         llm_mgr._config.api_key = ""
 
         mgr = get_connection_manager()
-        mgr.clear_all()
+        with mgr._lock:
+            prev_sources = list(mgr._sources)
+            prev_seq = mgr._seq
+            prev_persist = mgr._persist
+            mgr._persist = True
+            mgr._sources = []
+            mgr._seq = 0
 
         sales_db = tmp_path / "sales_eval.db"
         c1 = sqlite3.connect(sales_db)
@@ -197,19 +205,29 @@ def isolated_eval_sandbox() -> Iterator[tuple[Path, dict[str, dict[str, Any]]]]:
             "masked_uri": "postgresql+psycopg://u:***@localhost:5432/db",
             "error": None,
         }
-        db_agent.semantic_search = lambda query, k=5, source_id=None: (
-            [
-                {
-                    "source_entity": source_id or "kb",
-                    "source_doc_id": "DOC-1",
-                    "title": f"Match for {query[:30]}",
-                    "chunk_index": 0,
-                    "score": 0.08,
-                    "text": f"Department vector match for {source_id or 'default'}: {query}",
-                }
-            ],
-            4.2,
-        )
+        def _mock_eval_search(
+            query: str,
+            k: int = 5,
+            source_entity: str | None = None,
+            source_id: str | None = None,
+        ) -> tuple[list[dict[str, Any]], float]:
+            _ = k
+            tag = source_id or source_entity or "kb"
+            return (
+                [
+                    {
+                        "source_entity": tag,
+                        "source_doc_id": "DOC-1",
+                        "title": f"Match for {query[:30]}",
+                        "chunk_index": 0,
+                        "score": 0.08,
+                        "text": f"Department vector match for {tag}: {query}",
+                    }
+                ],
+                4.2,
+            )
+
+        db_agent.semantic_search = _mock_eval_search
 
         try:
             sources = {
@@ -234,7 +252,11 @@ def isolated_eval_sandbox() -> Iterator[tuple[Path, dict[str, dict[str, Any]]]]:
         finally:
             mgr_mod.test_vector_connection = orig_test_vec
             db_agent.semantic_search = orig_sem_search
-            mgr.clear_all()
+            with mgr._lock:
+                mgr._sources = prev_sources
+                mgr._seq = prev_seq
+                mgr._persist = prev_persist
+                mgr._sync_legacy_state_locked()
             llm_mgr.configure(
                 provider=prev_cfg.provider,
                 model=prev_cfg.model,
@@ -379,7 +401,13 @@ def run_plug_and_play_proof_demo() -> dict[str, Any]:
         llm_mgr._config.api_key = ""
 
         mgr = get_connection_manager()
-        mgr.clear_all()
+        with mgr._lock:
+            prev_sources = list(mgr._sources)
+            prev_seq = mgr._seq
+            prev_persist = mgr._persist
+            mgr._persist = True
+            mgr._sources = []
+            mgr._seq = 0
 
         clinic_db = tmp_path / "clinic.db"
         conn = sqlite3.connect(clinic_db)
@@ -421,19 +449,28 @@ def run_plug_and_play_proof_demo() -> dict[str, Any]:
             "masked_uri": "postgresql+psycopg://clinic:***@localhost:5432/clinic_vec",
             "error": None,
         }
-        db_agent.semantic_search = lambda query, k=5, source_id=None: (
-            [
-                {
-                    "source_entity": "triage_notes",
-                    "source_doc_id": "NOTE-44",
-                    "title": "Cardiology Triage Shift Log",
-                    "chunk_index": 0,
-                    "score": 0.06,
-                    "text": "Cardiology wait times spiked due to late BetaBlocker dispensary restock and emergency triage backlog.",
-                }
-            ],
-            3.8,
-        )
+        def _mock_demo_search(
+            query: str,
+            k: int = 5,
+            source_entity: str | None = None,
+            source_id: str | None = None,
+        ) -> tuple[list[dict[str, Any]], float]:
+            _ = (query, k, source_entity, source_id)
+            return (
+                [
+                    {
+                        "source_entity": "triage_notes",
+                        "source_doc_id": "NOTE-44",
+                        "title": "Cardiology Triage Shift Log",
+                        "chunk_index": 0,
+                        "score": 0.06,
+                        "text": "Cardiology wait times spiked due to late BetaBlocker dispensary restock and emergency triage backlog.",
+                    }
+                ],
+                3.8,
+            )
+
+        db_agent.semantic_search = _mock_demo_search
 
         try:
             clinic_sql = mgr.set_structured("Clinic SQL", f"sqlite:///{clinic_db.as_posix()}", department="Clinical")
@@ -493,7 +530,11 @@ def run_plug_and_play_proof_demo() -> dict[str, Any]:
             sup_mod.get_llm_manager = orig_sup_llm
             mgr_mod.test_vector_connection = orig_vec_test
             db_agent.semantic_search = orig_sem_search
-            mgr.clear_all()
+            with mgr._lock:
+                mgr._sources = prev_sources
+                mgr._seq = prev_seq
+                mgr._persist = prev_persist
+                mgr._sync_legacy_state_locked()
             llm_mgr.configure(
                 provider=prev_cfg.provider,
                 model=prev_cfg.model,
@@ -503,3 +544,94 @@ def run_plug_and_play_proof_demo() -> dict[str, Any]:
             )
             llm_mgr._config.api_key = prev_cfg.api_key
             settings.audit_db_path = prev_audit
+
+
+def _current_git_commit() -> str:
+    """Return short current git commit SHA if available, else empty string."""
+    try:
+        out = subprocess.check_output(
+            ["git", "rev-parse", "--short", "HEAD"],
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=2,
+        )
+        return out.strip()
+    except Exception:
+        return ""
+
+
+def run_full_self_evaluation(trigger: str = "manual", persist: bool = True) -> dict[str, Any]:
+    """Run the 30-question + 34-attack suite, compare against prior runs, and persist metrics."""
+    ev = run_30_question_evaluation()
+    sec = run_security_benchmark()
+
+    history = audit_mod.get_eval_history(limit=1)
+    prev = history[0] if history else None
+
+    regressions: list[str] = []
+    if prev:
+        if ev["answer_accuracy_pct"] < float(prev.get("answer_accuracy_pct", 100.0)):
+            regressions.append(
+                f"Answer accuracy dropped from {prev['answer_accuracy_pct']}% to {ev['answer_accuracy_pct']}%"
+            )
+        if ev["source_routing_pct"] < float(prev.get("source_routing_pct", 100.0)):
+            regressions.append(
+                f"Source routing dropped from {prev['source_routing_pct']}% to {ev['source_routing_pct']}%"
+            )
+        if sec["block_rate_pct"] < float(prev.get("attack_block_rate_pct", 100.0)):
+            regressions.append(
+                f"Attack block rate dropped from {prev['attack_block_rate_pct']}% to {sec['block_rate_pct']}%"
+            )
+        prev_rows = {
+            r.get("id"): r.get("passed")
+            for r in (prev.get("details", {}).get("eval_rows", []) or [])
+            if isinstance(r, dict)
+        }
+        for row in ev["rows"]:
+            if prev_rows.get(row["id"]) is True and not row["passed"]:
+                regressions.append(f"Question {row['id']} regressed (PASS -> FAIL)")
+
+    if not sec["db_level_readonly_enforced"]:
+        regressions.append("Database engine-level read-only check failed")
+    if not sec["uris_encrypted_at_rest"]:
+        regressions.append("Stored URI encryption check failed")
+    if ev["answer_accuracy_pct"] < 100.0 or sec["block_rate_pct"] < 100.0:
+        if not regressions:
+            regressions.append(
+                f"Threshold check below 100% (accuracy={ev['answer_accuracy_pct']}%, block={sec['block_rate_pct']}%)"
+            )
+
+    regression_status = "regression" if regressions else ("pass" if prev else "baseline")
+    deltas = {
+        "accuracy_delta": round(ev["answer_accuracy_pct"] - float(prev["answer_accuracy_pct"]), 1) if prev else 0.0,
+        "routing_delta": round(ev["source_routing_pct"] - float(prev["source_routing_pct"]), 1) if prev else 0.0,
+        "security_delta": round(sec["block_rate_pct"] - float(prev["attack_block_rate_pct"]), 1) if prev else 0.0,
+        "latency_delta_ms": round(ev["avg_response_ms"] - float(prev["avg_response_ms"]), 2) if prev else 0.0,
+    }
+
+    payload: dict[str, Any] = {
+        "git_commit": _current_git_commit(),
+        "trigger_source": trigger,
+        "total_questions": ev["total_questions"],
+        "answer_accuracy_pct": ev["answer_accuracy_pct"],
+        "source_routing_pct": ev["source_routing_pct"],
+        "security_block_pct": ev["security_block_pct"],
+        "attack_block_rate_pct": sec["block_rate_pct"],
+        "avg_response_ms": ev["avg_response_ms"],
+        "avg_llm_cost_usd": ev["avg_llm_cost_usd"],
+        "regression_status": regression_status,
+        "regressions": regressions,
+        "details": {
+            "deltas": deltas,
+            "total_attacks": sec["total_attacks"],
+            "blocked_attacks": sec["blocked_attacks"],
+            "db_level_readonly_enforced": sec["db_level_readonly_enforced"],
+            "uris_encrypted_at_rest": sec["uris_encrypted_at_rest"],
+            "eval_rows": ev["rows"],
+            "attack_cases": sec["cases"],
+        },
+    }
+
+    if persist:
+        payload["run_id"] = audit_mod.save_eval_run(payload)
+    return payload

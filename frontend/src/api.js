@@ -72,11 +72,50 @@ export const api = {
     request(
       `/api/v1/data/unstructured?limit=${limit}${sourceId ? `&source_id=${encodeURIComponent(sourceId)}` : ""}`
     ),
-  getQueryLogs: (limit = 20) => request(`/api/v1/logs?limit=${limit}`),
-  getMetrics: () => request("/api/v1/metrics"),
-  askQuestion: (question, target = "auto") =>
+  getQueryLogs: (limit = 20, department = "") =>
+    request(
+      `/api/v1/logs?limit=${limit}${department ? `&department=${encodeURIComponent(department)}` : ""}`
+    ),
+  getMetrics: (department = "") =>
+    request(
+      `/api/v1/metrics${department ? `?department=${encodeURIComponent(department)}` : ""}`
+    ),
+  getEvalHistory: (limit = 15) => request(`/api/v1/eval/history?limit=${limit}`),
+  runSelfEval: () => request("/api/v1/eval/run", { method: "POST" }),
+  getGlossary: () => request("/api/v1/glossary"),
+  addGlossaryTerm: (term, definition, department = "") =>
+    request("/api/v1/glossary", {
+      method: "POST",
+      body: JSON.stringify({ term, definition, department }),
+    }),
+  deleteGlossaryTerm: (termId) =>
+    request(`/api/v1/glossary/${termId}`, {
+      method: "DELETE",
+    }),
+  clearSession: (sessionId) =>
+    request(`/api/v1/sessions/${encodeURIComponent(sessionId)}`, {
+      method: "DELETE",
+    }),
+  createReport: (question, payload) =>
+    request("/api/v1/reports", {
+      method: "POST",
+      body: JSON.stringify({ question, payload }),
+    }),
+  getReport: (reportId) => request(`/api/v1/reports/${encodeURIComponent(reportId)}`),
+  getLlmConfig: () => request("/api/v1/llm"),
+  configureLlm: (payload) =>
+    request("/api/v1/llm", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  testLlm: (payload = {}) =>
+    request("/api/v1/llm/test", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  askQuestion: (question, target = "auto", session_id = "", department = "") =>
     request("/api/v1/ask", {
       method: "POST",
-      body: JSON.stringify({ question, target }),
+      body: JSON.stringify({ question, target, session_id, department }),
     }),
 };

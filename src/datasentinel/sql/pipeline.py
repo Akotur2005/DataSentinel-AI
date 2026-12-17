@@ -23,6 +23,8 @@ def _generate_sql_with_llm(
     schema_info: dict[str, Any],
     previous_sql: str | None = None,
     error_feedback: str | None = None,
+    glossary_context: str = "",
+    conversation_context: str = "",
 ) -> str:
     """Use the configured LangChain LLM to generate or repair a read-only SQL query."""
     dialect = schema_info.get("dialect", "sql")
@@ -36,11 +38,17 @@ def _generate_sql_with_llm(
         "1. Output ONLY the raw SQL query (no markdown fences, no explanation, no comments).\n"
         "2. Use ONLY SELECT (or WITH ... SELECT). Never write INSERT, UPDATE, DELETE, DROP, or DDL.\n"
         "3. Use exact table and column names from the schema.\n"
-        "4. Always include a LIMIT <= 100.\n\n"
+        "4. Always include a LIMIT <= 100.\n"
+        "5. Never filter table columns (like city, country, warehouse, or store) using database/source names mentioned in the prompt (e.g., 'Sales Warehouse', 'Northwind', 'ClassicModels', 'GIT SS', 'Sales Vector Store').\n"
+        "6. When asked for top N items/customers/projects/cities OR comparisons (even if the prompt also asks which is 'worst'/'highest'/'spiked'), ALWAYS return the multi-row grouped breakdown (LIMIT >= N, e.g., LIMIT 5 or LIMIT 10, NEVER LIMIT 1) and group only by the entity column (not extra columns unless requested), so results can be charted.\n\n"
         f"{schema_text}"
     )
+    if glossary_context:
+        system_prompt += f"\n\n{glossary_context}"
 
     user_prompt = f"User question: {question}"
+    if conversation_context:
+        user_prompt = f"{conversation_context}\n\n{user_prompt}"
     if error_feedback:
         user_prompt += (
             f"\n\nYour previous SQL attempt failed:\n{previous_sql}\n"
@@ -143,6 +151,8 @@ def generate_sql(
     schema_info: dict[str, Any],
     previous_sql: str | None = None,
     error_feedback: str | None = None,
+    glossary_context: str = "",
+    conversation_context: str = "",
 ) -> tuple[str, str]:
     """Generate SQL via configured LangChain LLM, or fallback to schema-aware mapper."""
     q = question.strip()
@@ -158,6 +168,8 @@ def generate_sql(
                 schema_info=schema_info,
                 previous_sql=previous_sql,
                 error_feedback=error_feedback,
+                glossary_context=glossary_context,
+                conversation_context=conversation_context,
             )
             return sql, "llm"
         except Exception:

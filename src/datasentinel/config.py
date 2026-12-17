@@ -1,8 +1,41 @@
 """Centralized application settings loaded from environment / .env."""
 
+import os
 from functools import lru_cache
+from urllib.parse import urlparse, urlunparse
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+def running_in_container() -> bool:
+    """Return True when executing inside a Linux/Docker container."""
+    return os.path.exists("/.dockerenv") or (
+        os.environ.get("DOCKER_CONTAINER", "").strip().lower() in {"1", "true", "yes"}
+    )
+
+
+def resolve_container_uri(uri: str) -> str:
+    """Rewrite localhost hosts to host.docker.internal when running inside Docker."""
+    cleaned = uri.strip()
+    if not cleaned or not running_in_container():
+        return cleaned
+    try:
+        parsed = urlparse(cleaned)
+    except Exception:
+        return cleaned
+    scheme = parsed.scheme.lower()
+    if not scheme or scheme.startswith("sqlite") or scheme in {"json", "file"}:
+        return cleaned
+    if parsed.hostname not in {"localhost", "127.0.0.1", "::1"}:
+        return cleaned
+    auth = ""
+    if parsed.username is not None:
+        auth = parsed.username
+        if parsed.password is not None:
+            auth = f"{auth}:{parsed.password}"
+        auth = f"{auth}@"
+    port = f":{parsed.port}" if parsed.port is not None else ""
+    return urlunparse(parsed._replace(netloc=f"{auth}host.docker.internal{port}"))
 
 
 class Settings(BaseSettings):
@@ -34,17 +67,25 @@ class Settings(BaseSettings):
     llm_temperature: float = 0.0
     openai_api_key: str = ""
     gemini_api_key: str = ""
+    groq_api_key: str = ""
+    ollama_base_url: str = "http://localhost:11434/v1"
     embedding_model: str = "sentence-transformers/all-MiniLM-L6-v2"
 
     def resolve_llm_api_key(self) -> str:
-        """Resolve API key from LLM_API_KEY or provider-specific keys."""
+        """Resolve API key from LLM_API_KEY or the active provider's dedicated key."""
         if self.llm_api_key.strip():
             return self.llm_api_key.strip()
         provider = self.llm_provider.strip().lower()
-        if provider == "gemini" and self.gemini_api_key.strip():
+        if provider == "gemini":
             return self.gemini_api_key.strip()
+        if provider == "groq":
+            return self.groq_api_key.strip()
+        if provider == "ollama":
+            return ""
         if self.openai_api_key.strip():
             return self.openai_api_key.strip()
+        if self.groq_api_key.strip():
+            return self.groq_api_key.strip()
         if self.gemini_api_key.strip():
             return self.gemini_api_key.strip()
         return ""

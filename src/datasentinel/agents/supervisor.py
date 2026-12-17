@@ -4,7 +4,10 @@ import json
 import re
 from typing import Any
 
+from datasentinel.agents.memory import format_conversation_context, is_followup_question
 from datasentinel.agents.state import AgentState, add_trace
+from datasentinel.agents.trust import verify_answer_evidence
+from datasentinel.db.audit import format_glossary_context
 from datasentinel.db.manager import SourceConfig, get_connection_manager
 from datasentinel.llm.client import get_llm_manager
 from datasentinel.semi_structured.pipeline import UNSAFE_SEMI_HINT_PATTERN
@@ -101,6 +104,8 @@ def _llm_choose_route(
     question: str,
     all_included: list[SourceConfig],
     manager: Any,
+    conversation_context: str = "",
+    glossary_context: str = "",
 ) -> tuple[str, list[SourceConfig], str] | None:
     """Use the active LLM to route ambiguous questions across connected sources."""
     llm_mgr = get_llm_manager()
@@ -115,7 +120,10 @@ def _llm_choose_route(
         "Return ONLY valid JSON with keys: route ('data' or 'admin'), source_ids (list of 1+ source ids when route='data'), and reason (short string).\n"
         "Do not invent source ids not in the catalog."
     )
+    if glossary_context:
+        system_prompt += f"\n\n{glossary_context}"
     user_prompt = (
+        f"{conversation_context + chr(10) + chr(10) if conversation_context else ''}"
         f"Question: {question}\n\n"
         f"Available Sources:\n{json.dumps(catalog, indent=2)}"
     )
@@ -289,8 +297,26 @@ def _rank_matched_sources(
     return [src for sc, src in scored if sc >= max_score]
 
 
-def _plan_tasks(question: str, target_hint: str) -> tuple[str, list[SourceConfig], str, str]:
-    """Determine route, sources, routing_mode, and reason (LLM-assisted for ambiguous auto queries)."""
+def matches_section(source_dept: str, section_filter: str) -> bool:
+    """Case-insensitive match between a source department tag and an active UI section filter."""
+    clean_filter = (section_filter or "").strip().lower()
+    if not clean_filter or clean_filter == "all":
+        return True
+    actual = (source_dept or "").strip().lower()
+    if clean_filter == "general":
+        return actual in {"", "general"}
+    return actual == clean_filter
+
+
+def _plan_tasks(
+    question: str,
+    target_hint: str,
+    conversation_history: list[dict[str, Any]] | None = None,
+    conversation_context: str = "",
+    glossary_context: str = "",
+    department: str = "",
+) -> tuple[str, list[SourceConfig], str, str]:
+    """Determine route, sources, routing_mode, and reason (LLM-assisted + follow-up memory)."""
     if target_hint == "admin" or (
         target_hint == "auto"
         and ADMIN_QUESTION_PATTERN.search(question)
@@ -299,9 +325,15 @@ def _plan_tasks(question: str, target_hint: str) -> tuple[str, list[SourceConfig
         return "admin", [], "deterministic", "Matched system inspection intent."
 
     manager = get_connection_manager()
-    struct_sources = manager.list_sources("structured", included_only=True)
-    semi_sources = manager.list_sources("semi_structured", included_only=True)
-    vec_sources = manager.list_sources("unstructured", included_only=True)
+    struct_sources = [
+        s for s in manager.list_sources("structured", included_only=True) if matches_section(s.department, department)
+    ]
+    semi_sources = [
+        s for s in manager.list_sources("semi_structured", included_only=True) if matches_section(s.department, department)
+    ]
+    vec_sources = [
+        s for s in manager.list_sources("unstructured", included_only=True) if matches_section(s.department, department)
+    ]
 
     if target_hint == "structured":
         return "data", struct_sources, "deterministic", "Explicit structured target."
@@ -323,14 +355,36 @@ def _plan_tasks(question: str, target_hint: str) -> tuple[str, list[SourceConfig
     lower = question.lower()
     tokens = set(re.findall(r"[a-z0-9_]+", lower))
 
+    if conversation_history and is_followup_question(question, conversation_history):
+        last_ids = set(conversation_history[-1].get("source_ids", []))
+        prev_sources = [s for s in all_included if s.id in last_ids]
+        extra = [
+            s
+            for s in all_included
+            if _source_matches_tokens(s, tokens) and s.id not in last_ids
+        ]
+        if prev_sources:
+            return (
+                "data",
+                prev_sources + extra,
+                "follow_up_memory",
+                "Continued from previous conversation turn.",
+            )
+
     matched_sources = [s for s in all_included if _source_matches_tokens(s, tokens)]
+    explicit_all = bool(
+        re.search(
+            r"\b(all\s+sources|all\s+databases|all\s+dbs?|every\s+source|every\s+database|across\s+all)\b",
+            lower,
+        )
+    )
 
     # Cross-source / multi-department questions query all relevant (or all included) sources
-    if any(
+    if explicit_all or any(
         w in tokens
         for w in ("why", "reason", "cause", "explain", "across", "overall", "both", "all", "compare", "departments", "intra")
     ):
-        if len(matched_sources) >= 2:
+        if not explicit_all and len(matched_sources) >= 2:
             return "data", matched_sources, "deterministic", "Multi-department comparison keywords."
         return "data", all_included, "deterministic", "Cross-source analysis keywords."
 
@@ -363,7 +417,13 @@ def _plan_tasks(question: str, target_hint: str) -> tuple[str, list[SourceConfig
             return "data", semi_sources, "deterministic", "Matched semi-structured layer keywords."
 
     # Ambiguous auto question fallback: ask the LLM router when configured, otherwise deterministic default
-    llm_choice = _llm_choose_route(question, all_included, manager)
+    llm_choice = _llm_choose_route(
+        question,
+        all_included,
+        manager,
+        conversation_context=conversation_context,
+        glossary_context=glossary_context,
+    )
     if llm_choice is not None:
         llm_route, llm_sources, llm_reason = llm_choice
         return llm_route, llm_sources, "llm_router", llm_reason
@@ -379,23 +439,38 @@ def supervisor_plan_node(state: AgentState) -> dict[str, Any]:
     """Initial Supervisor step: classify question and build per-source execution plan."""
     question = state["question"]
     target_hint = state.get("target_hint", "auto")
+    department = state.get("department", "")
+    history = list(state.get("conversation_history", []))
+    conv_ctx = format_conversation_context(history)
+    glossary_ctx, glossary_terms = format_glossary_context(question)
     manager = get_connection_manager()
 
-    route, selected_sources, routing_mode, route_reason = _plan_tasks(question, target_hint)
+    route, selected_sources, routing_mode, route_reason = _plan_tasks(
+        question,
+        target_hint,
+        conversation_history=history,
+        conversation_context=conv_ctx,
+        glossary_context=glossary_ctx,
+        department=department,
+    )
+
+    section_sources = [s for s in manager.list_sources() if matches_section(s.department, department)]
 
     if route == "data" and not selected_sources:
-        all_connected = manager.list_sources()
         hint = (
-            "All connected sources are currently unchecked/excluded. Enable at least one source to query."
-            if all_connected
-            else "No external Structured, Semi-Structured, or Vector DB source is connected yet. Connect at least one source in Connect Sources."
+            "All connected sources in this section are currently unchecked/excluded. Enable at least one source to query."
+            if section_sources
+            else "No External Structured, Semi-Structured, or Vector DB source is connected in this section yet. Connect at least one source in Connect Sources."
         )
         return {
             "route": "no_sources",
             "routing_mode": routing_mode,
+            "glossary_context": glossary_ctx,
+            "glossary_terms": glossary_terms,
+            "followup_used": routing_mode == "follow_up_memory",
             "pending_tasks": [],
             "included_sources": [],
-            "excluded_sources": [manager._serialize_source(s) for s in all_connected],
+            "excluded_sources": [manager._serialize_source(s) for s in section_sources],
             "answer": hint,
             "step_count": state.get("step_count", 0) + 1,
             "agent_trace": add_trace(
@@ -409,24 +484,32 @@ def supervisor_plan_node(state: AgentState) -> dict[str, Any]:
 
     tasks = [_to_task(src) for src in selected_sources]
     selected_ids = {s.id for s in selected_sources}
-    all_sources = manager.list_sources()
     included_serialized = [manager._serialize_source(s) for s in selected_sources]
     excluded_serialized = [
         {
             **manager._serialize_source(s),
             "exclude_reason": "paused" if not s.included else "not_targeted",
         }
-        for s in all_sources
+        for s in section_sources
         if s.id not in selected_ids
     ]
 
-    all_included_count = sum(1 for s in all_sources if s.included)
-    max_steps = max(int(state.get("max_steps", 25)), (all_included_count + 2) * 6 + 6)
+    all_included_count = sum(1 for s in section_sources if s.included)
+    max_steps = max(state.get("max_steps", 25), (all_included_count + 2) * 6 + 6)
     included_names = ", ".join(s["display_name"] for s in included_serialized) or "none"
-    mode_tag = "LLM Router" if routing_mode == "llm_router" else "Deterministic"
+    mode_tag = (
+        "LLM Router"
+        if routing_mode == "llm_router"
+        else "Follow-Up Memory"
+        if routing_mode == "follow_up_memory"
+        else "Deterministic"
+    )
     return {
         "route": route,
         "routing_mode": routing_mode,
+        "glossary_context": glossary_ctx,
+        "glossary_terms": glossary_terms,
+        "followup_used": routing_mode == "follow_up_memory",
         "pending_tasks": tasks,
         "current_task": tasks[0] if tasks else "",
         "completed_tasks": [],
@@ -437,7 +520,7 @@ def supervisor_plan_node(state: AgentState) -> dict[str, Any]:
         "retry_count": 0,
         "max_retries": 2,
         "followup_count": 0,
-        "max_followups": int(state.get("max_followups", 2)),
+        "max_followups": state.get("max_followups", 2),
         "max_steps": max_steps,
         "blocked": False,
         "step_count": state.get("step_count", 0) + 1,
@@ -453,8 +536,8 @@ def supervisor_plan_node(state: AgentState) -> dict[str, Any]:
 def supervisor_complete_node(state: AgentState) -> dict[str, Any]:
     """Advance queued tasks, run LLM completeness check-and-loop, or format final summary."""
     pending = list(state.get("pending_tasks", []))
-    step_count = int(state.get("step_count", 0))
-    max_steps = int(state.get("max_steps", 25))
+    step_count = state.get("step_count", 0)
+    max_steps = state.get("max_steps", 25)
 
     if pending and step_count < max_steps:
         next_task = pending[0]
@@ -479,16 +562,19 @@ def supervisor_complete_node(state: AgentState) -> dict[str, Any]:
     analytics = state.get("analytics_summary", {})
     included_sources = list(state.get("included_sources", []))
     excluded_sources = list(state.get("excluded_sources", []))
-    followup_count = int(state.get("followup_count", 0))
-    max_followups = int(state.get("max_followups", 2))
+    followup_count = state.get("followup_count", 0)
+    max_followups = state.get("max_followups", 2)
 
     # Agentic Supervisor check-and-loop: inspect retrieved findings & query follow-up source if incomplete
     manager = get_connection_manager()
     queried_ids = set(state.get("completed_tasks", [])) | {
         str(v.get("source_id") or k) for k, v in db_results.items()
     }
+    department = state.get("department", "")
     remaining_sources = [
-        s for s in manager.list_sources(included_only=True) if s.id not in queried_ids
+        s
+        for s in manager.list_sources(included_only=True)
+        if s.id not in queried_ids and matches_section(s.department, department)
     ]
     verdict_note = state.get("completeness_verdict", "")
 
@@ -534,26 +620,63 @@ def supervisor_complete_node(state: AgentState) -> dict[str, Any]:
                     ),
                 }
 
+    conv_ctx = format_conversation_context(state.get("conversation_history", []))
+    gloss_ctx = state.get("glossary_context", "")
+    direct_answer = (
+        _synthesize_direct_answer(
+            question,
+            db_results,
+            analytics,
+            glossary_context=gloss_ctx,
+            conversation_context=conv_ctx,
+        )
+        if db_results
+        else ""
+    )
+    trust_report = verify_answer_evidence(
+        direct_answer=direct_answer,
+        db_results=db_results,
+        analytics_summary=analytics,
+        question=question,
+    )
     answer = _format_combined_answer(
         question=question,
         db_results=db_results,
         analytics=analytics,
         included_sources=included_sources,
         excluded_sources=excluded_sources,
+        precomputed_direct=direct_answer,
     )
     verdict_suffix = f" Verdict: {verdict_note}" if verdict_note else ""
+
+    trace = add_trace(
+        state,
+        agent="Supervisor",
+        action="verify_completeness",
+        detail=f"Completed {len(db_results)} source(s); formatted combined answer.{verdict_suffix}",
+    )
+    trust_status = "ok" if trust_report.get("flagged_count", 0) == 0 else "failed"
+    trace.append(
+        {
+            "step": len(trace) + 1,
+            "agent": "Trust Verifier",
+            "action": "verify_trust_evidence",
+            "status": trust_status,
+            "detail": (
+                f"Trust score {trust_report.get('trust_score_pct', 100.0)}% — "
+                f"{trust_report.get('verified_count', 0)}/{trust_report.get('total_claims', 0)} verified, "
+                f"{trust_report.get('flagged_count', 0)} flagged."
+            ),
+        }
+    )
 
     return {
         "current_task": "",
         "answer": answer,
+        "trust_report": trust_report,
         "completeness_verdict": verdict_note,
         "step_count": step_count + 1,
-        "agent_trace": add_trace(
-            state,
-            agent="Supervisor",
-            action="verify_completeness",
-            detail=f"Completed {len(db_results)} source(s); formatted combined answer.{verdict_suffix}",
-        ),
+        "agent_trace": trace,
     }
 
 
@@ -587,6 +710,8 @@ def _synthesize_direct_answer(
     question: str,
     db_results: dict[str, Any],
     analytics: dict[str, Any] | None = None,
+    glossary_context: str = "",
+    conversation_context: str = "",
 ) -> str:
     """Produce a concise executive Direct Answer using active LLM or deterministic KPIs."""
     layers_kpis = (analytics or {}).get("layers", {})
@@ -642,6 +767,8 @@ def _synthesize_direct_answer(
                 "and DO NOT use Markdown headings (#) or bold asterisks (**)."
             )
             user_prompt = (
+                f"{conversation_context + chr(10) + chr(10) if conversation_context else ''}"
+                f"{glossary_context + chr(10) + chr(10) if glossary_context else ''}"
                 f"Question: {question}\n\n"
                 f"Queried Evidence ({len(brief_sources)} sources):\n{json.dumps(brief_sources, default=str)[:6500]}\n\n"
                 f"Key Pattern Judgments:\n" + ("\n".join(pat_titles) if pat_titles else "None")
@@ -688,9 +815,16 @@ def _format_combined_answer(
     analytics: dict[str, Any] | None = None,
     included_sources: list[dict[str, Any]] | None = None,
     excluded_sources: list[dict[str, Any]] | None = None,
+    precomputed_direct: str | None = None,
 ) -> str:
     """Format Direct Answer plus multi-source database breakdown and KPIs without Markdown clutter."""
     if not db_results:
+        if excluded_sources:
+            skipped = ", ".join(
+                f"{s.get('display_name', s.get('name'))} ({s.get('exclude_reason', 'skipped')})"
+                for s in excluded_sources
+            )
+            return f"No reachable data sources returned results for '{question}'. Skipped sources: {skipped}."
         return f"No results were retrieved for '{question}'."
 
     type_titles = {
@@ -700,7 +834,9 @@ def _format_combined_answer(
     }
 
     sections: list[str] = []
-    direct_answer = _synthesize_direct_answer(question, db_results, analytics)
+    direct_answer = precomputed_direct if precomputed_direct is not None else _synthesize_direct_answer(
+        question, db_results, analytics
+    )
     sections.append(f"Direct Answer\n{direct_answer}")
 
     if included_sources:

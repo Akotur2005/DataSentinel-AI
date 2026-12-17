@@ -42,4 +42,4 @@ pythonpath = ["src"]
 
 [tool.pyrefly]
 search-path = ["src"]
-site-package-path = [".venv312/Lib/site-packages", ".venv/Lib/site-packages"]
+site-package-path = [".venv312/Lib/site-packages"]

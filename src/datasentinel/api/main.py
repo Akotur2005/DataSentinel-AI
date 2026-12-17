@@ -8,8 +8,20 @@ from pydantic import BaseModel, Field
 
 from datasentinel import __version__
 from datasentinel.agents.graph import run_multi_agent_workflow
-from datasentinel.db.audit import get_audit_metrics, get_recent_query_logs
+from datasentinel.agents.memory import get_session_memory
+from datasentinel.db.audit import (
+    add_glossary_term,
+    delete_glossary_term,
+    get_audit_metrics,
+    get_eval_history,
+    get_recent_query_logs,
+    get_shared_report,
+    list_glossary_terms,
+    list_shared_reports,
+    save_shared_report,
+)
 from datasentinel.db.manager import get_connection_manager
+from datasentinel.evaluation import run_full_self_evaluation
 from datasentinel.db.semi_structured import test_semi_structured_connection
 from datasentinel.db.structured import test_structured_connection
 from datasentinel.db.vector_store import test_vector_connection
@@ -18,6 +30,7 @@ from datasentinel.embeddings.ingest import (
     ingest_from_semi_structured,
 )
 from datasentinel.embeddings.search import answer_unstructured_question
+from datasentinel.llm.client import get_llm_manager
 
 app = FastAPI(
     title="DataSentinel AI API",
@@ -28,6 +41,8 @@ app = FastAPI(
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[
+        "http://localhost:5180",
+        "http://127.0.0.1:5180",
         "http://localhost:5173",
         "http://127.0.0.1:5173",
         "http://localhost:4173",
@@ -103,6 +118,42 @@ class AskRequest(BaseModel):
         default="auto",
         pattern="^(auto|agents|structured|semi_structured|unstructured|admin)$",
     )
+    session_id: str = Field(default="", max_length=120)
+    department: str = Field(default="", max_length=120)
+
+
+class GlossaryTermPayload(BaseModel):
+    """Company business glossary rule payload."""
+
+    term: str = Field(..., min_length=1, max_length=100)
+    definition: str = Field(..., min_length=2, max_length=500)
+    department: str = Field(default="", max_length=80)
+
+
+class ShareReportPayload(BaseModel):
+    """Read-only shared snapshot creation payload."""
+
+    question: str = Field(..., min_length=1, max_length=1000)
+    payload: dict[str, Any]
+
+
+class LLMConfigurePayload(BaseModel):
+    """Runtime LLM provider & failover configuration payload."""
+
+    provider: str = Field(..., pattern="^(openai|gemini|groq|ollama|openai_compatible)$")
+    model: str = Field(default="", max_length=120)
+    api_key: str = Field(default="", max_length=400)
+    base_url: str = Field(default="", max_length=400)
+    auto_failover: bool | None = None
+
+
+class LLMTestPayload(BaseModel):
+    """Optional override parameters when probing LLM connectivity."""
+
+    provider: str | None = Field(default=None, pattern="^(openai|gemini|groq|ollama|openai_compatible)$")
+    model: str = Field(default="", max_length=120)
+    api_key: str = Field(default="", max_length=400)
+    base_url: str = Field(default="", max_length=400)
 
 
 class AskResponse(BaseModel):
@@ -131,8 +182,14 @@ class AskResponse(BaseModel):
     chart_spec: dict | None = None
     charts: list[dict] = Field(default_factory=list)
     analytics_summary: dict = Field(default_factory=dict)
+    trust_report: dict = Field(default_factory=dict)
     admin_report: dict = Field(default_factory=dict)
     agent_trace: list[dict] = Field(default_factory=list)
+    session_id: str = ""
+    memory_turns: int = 0
+    followup_used: bool = False
+    glossary_terms: list[dict] = Field(default_factory=list)
+    cache_hit: bool = False
 
 
 @app.get("/health")
@@ -312,26 +369,57 @@ def semi_structured_schema(source_id: str | None = Query(default=None)) -> dict:
 
 
 @app.get("/api/v1/logs")
-def query_logs(limit: int = Query(default=20, ge=1, le=100)) -> dict:
-    """Return recent local query audit logs."""
-    logs = get_recent_query_logs(limit=limit)
+def query_logs(
+    limit: int = Query(default=20, ge=1, le=100),
+    department: str = Query(default="", max_length=120),
+) -> dict:
+    """Return recent local query audit logs (optionally scoped by section/department)."""
+    clean_dept = department if isinstance(department, str) else ""
+    logs = get_recent_query_logs(limit=limit, department=clean_dept)
     return {"count": len(logs), "logs": logs}
 
 
 @app.get("/api/v1/metrics")
-def system_metrics() -> dict:
+def system_metrics(department: str = Query(default="", max_length=120)) -> dict:
     """Phase 7 endpoint: return aggregated query execution, security block, and source metrics."""
+    from datasentinel.agents.supervisor import matches_section
+
+    clean_dept = department if isinstance(department, str) else ""
     conns = get_connection_manager().describe_connections()
+    all_srcs = [
+        s for s in conns["all_sources"] if matches_section(s.get("department", ""), clean_dept)
+    ]
     return {
-        "audit": get_audit_metrics(),
+        "audit": get_audit_metrics(department=clean_dept),
         "sources": {
-            "structured": conns["structured"]["source_count"],
-            "semi_structured": conns["semi_structured"]["source_count"],
-            "unstructured": conns["unstructured"]["source_count"],
-            "total_connected": len(conns["all_sources"]),
-            "total_included": len(conns["included_sources"]),
+            "structured": sum(1 for s in all_srcs if s.get("source_type") == "structured"),
+            "semi_structured": sum(1 for s in all_srcs if s.get("source_type") == "semi_structured"),
+            "unstructured": sum(1 for s in all_srcs if s.get("source_type") == "unstructured"),
+            "total_connected": len(all_srcs),
+            "total_included": sum(1 for s in all_srcs if s.get("included")),
         },
+        "latest_eval": (get_eval_history(limit=1) or [None])[0],
     }
+
+
+@app.get("/api/v1/eval/history")
+def eval_history(limit: int = Query(default=15, ge=1, le=50)) -> dict:
+    """Return persisted Self-Evaluating Agent benchmark history and regression statuses."""
+    runs = get_eval_history(limit=limit)
+    return {
+        "count": len(runs),
+        "latest": runs[0] if runs else None,
+        "runs": runs,
+    }
+
+
+@app.post("/api/v1/eval/run")
+def trigger_self_evaluation() -> dict:
+    """Execute the 30-question accuracy & 34-attack security suite and persist regression history."""
+    try:
+        return run_full_self_evaluation(trigger="ui", persist=True)
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
 
 
 @app.get("/api/v1/data/structured/{entity}")
@@ -392,9 +480,106 @@ def ask_question(payload: AskRequest) -> AskResponse:
         result = run_multi_agent_workflow(
             question=payload.question,
             target_hint=payload.target,
+            session_id=payload.session_id,
+            department=payload.department,
         )
         return AskResponse(**result)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+
+@app.get("/api/v1/glossary")
+def get_glossary() -> dict:
+    """List saved company business glossary rules."""
+    terms = list_glossary_terms()
+    return {"count": len(terms), "terms": terms}
+
+
+@app.post("/api/v1/glossary")
+def create_glossary_term(payload: GlossaryTermPayload) -> dict:
+    """Create or update a business glossary definition."""
+    try:
+        return add_glossary_term(payload.term, payload.definition, payload.department)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.delete("/api/v1/glossary/{term_id}")
+def remove_glossary_term(term_id: int) -> dict:
+    """Delete a business glossary term by ID."""
+    if not delete_glossary_term(term_id):
+        raise HTTPException(status_code=404, detail=f"Glossary term '{term_id}' not found.")
+    return {"removed": True, "term_id": term_id}
+
+
+@app.get("/api/v1/sessions/{session_id}")
+def read_session_memory(session_id: str) -> dict:
+    """Inspect stored conversational follow-up history for a session_id."""
+    turns = get_session_memory().get_history(session_id, limit=6)
+    return {"session_id": session_id, "count": len(turns), "turns": turns}
+
+
+@app.delete("/api/v1/sessions/{session_id}")
+def reset_session_memory(session_id: str) -> dict:
+    """Clear conversational follow-up memory for a session_id."""
+    cleared = get_session_memory().clear_session(session_id)
+    return {"session_id": session_id, "cleared": cleared}
+
+
+@app.post("/api/v1/reports")
+def create_shared_report_endpoint(body: ShareReportPayload) -> dict:
+    """Save a verified read-only snapshot and return its shareable /report/{id} path."""
+    return save_shared_report(body.question, body.payload)
+
+
+@app.get("/api/v1/reports")
+def list_shared_reports_endpoint(limit: int = Query(default=15, ge=1, le=50)) -> dict:
+    """List recent shared report snapshots."""
+    reports = list_shared_reports(limit=limit)
+    return {"count": len(reports), "reports": reports}
+
+
+@app.get("/api/v1/reports/{report_id}")
+def read_shared_report_endpoint(report_id: str) -> dict:
+    """Retrieve a read-only shared report snapshot by ID."""
+    report = get_shared_report(report_id)
+    if not report:
+        raise HTTPException(status_code=404, detail=f"Shared report '{report_id}' not found.")
+    return report
+
+
+@app.get("/api/v1/llm")
+def get_llm_status_endpoint() -> dict:
+    """Return active LLM provider, masked key, failover flag, and ready providers."""
+    return get_llm_manager().describe()
+
+
+@app.post("/api/v1/llm")
+def configure_llm_endpoint(payload: LLMConfigurePayload) -> dict:
+    """Switch active LLM provider (Gemini, Groq, Ollama, OpenAI) or failover setting at runtime."""
+    try:
+        return get_llm_manager().configure(
+            provider=payload.provider,
+            model=payload.model,
+            api_key=payload.api_key,
+            base_url=payload.base_url,
+            auto_failover=payload.auto_failover,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/v1/llm/test")
+def test_llm_endpoint(payload: LLMTestPayload) -> dict:
+    """Test live connectivity against the configured or specified LLM provider."""
+    try:
+        return get_llm_manager().test_connection(
+            provider=payload.provider,
+            model=payload.model,
+            api_key=payload.api_key,
+            base_url=payload.base_url,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
