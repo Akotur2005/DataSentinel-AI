@@ -168,7 +168,7 @@ def init_pgvector_table(
                     """
                 ).format(
                     table=sql.Identifier(table_name),
-                    dim=sql.SQL(str(int(vector_size))),
+                    dim=sql.Literal(vector_size),
                 )
             )
         conn.commit()
