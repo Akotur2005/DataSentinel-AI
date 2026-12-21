@@ -148,3 +148,33 @@ def test_semantic_query_cache_hits_and_executes_live(tmp_path: Path) -> None:
     assert r2["cache_hit"] is True
     assert len(r2["rows"]) == initial_count + 1
     assert any(step["agent"] == "Semantic Cache" for step in r2["agent_trace"])
+
+
+def test_cloud_vercel_cors_and_auto_seed_demo(tmp_path: Path, monkeypatch) -> None:
+    from fastapi.testclient import TestClient
+    from datasentinel.api.main import _auto_seed_demo_if_empty, app
+    from datasentinel.config import get_settings
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("AUTO_SEED_DEMO", "true")
+    get_settings.cache_clear()
+    try:
+        _auto_seed_demo_if_empty()
+        mgr = get_connection_manager()
+        sources = mgr.list_sources()
+        assert len(sources) == 6
+        assert all(s.department == "Enterprise" for s in sources)
+
+        client = TestClient(app)
+        resp = client.options(
+            "/api/v1/ask",
+            headers={
+                "Origin": "https://datasentinel-ai.vercel.app",
+                "Access-Control-Request-Method": "POST",
+            },
+        )
+        assert resp.status_code == 200
+        assert resp.headers.get("access-control-allow-origin") == "https://datasentinel-ai.vercel.app"
+    finally:
+        monkeypatch.delenv("AUTO_SEED_DEMO", raising=False)
+        get_settings.cache_clear()

@@ -1,5 +1,8 @@
 """FastAPI backend for DataSentinel AI (Phases 1-5: Plug-and-Play Sources + Vector DB + 6-Agent LangGraph)."""
 
+from contextlib import asynccontextmanager
+import os
+from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, HTTPException, Query
@@ -9,6 +12,7 @@ from pydantic import BaseModel, Field
 from datasentinel import __version__
 from datasentinel.agents.graph import run_multi_agent_workflow
 from datasentinel.agents.memory import get_session_memory
+from datasentinel.config import get_settings
 from datasentinel.db.audit import (
     add_glossary_term,
     delete_glossary_term,
@@ -32,23 +36,83 @@ from datasentinel.embeddings.ingest import (
 from datasentinel.embeddings.search import answer_unstructured_question
 from datasentinel.llm.client import get_llm_manager
 
+def _auto_seed_demo_if_empty() -> None:
+    """Seed and register demo enterprise sources on fresh cloud boots when AUTO_SEED_DEMO=true."""
+    settings = get_settings()
+    if not settings.auto_seed_demo:
+        return
+    manager = get_connection_manager()
+    if manager.list_sources():
+        return
+    seed_script = Path(__file__).resolve().parents[3] / "scripts" / "seed_7_department_dbs.py"
+    if not seed_script.exists():
+        return
+    try:
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("seed_7_department_dbs", seed_script)
+        if spec is None or spec.loader is None:
+            return
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        data_dir = Path("data")
+        data_dir.mkdir(parents=True, exist_ok=True)
+        mod.seed_finance_db(data_dir / "finance_budgets.db")
+        mod.seed_hr_db(data_dir / "hr_workforce.db")
+        mod.seed_operations_db(data_dir / "ops_logistics.db")
+        mod.seed_support_db(data_dir / "support_tickets.db")
+        mod.seed_semi_structured_folders(data_dir)
+
+        dept = "Enterprise"
+        manager.set_structured("Finance Budgets", "sqlite:///data/finance_budgets.db", department=dept)
+        manager.set_structured("HR Workforce", "sqlite:///data/hr_workforce.db", department=dept)
+        manager.set_structured("Ops Logistics", "sqlite:///data/ops_logistics.db", department=dept)
+        manager.set_structured("Support Desk", "sqlite:///data/support_tickets.db", department=dept)
+        manager.set_semi_structured("Ops Telemetry JSON", "json://data/ops_telemetry", department=dept)
+        manager.set_semi_structured("Support Escalations JSON", "json://data/support_feedback", department=dept)
+
+        vec_uri = os.environ.get("SEED_VECTOR_URI", "").strip()
+        if vec_uri:
+            mod.seed_vector_table(explicit_uri=vec_uri)
+            manager.set_vector_store(
+                "Enterprise Incident Vector",
+                write_uri=vec_uri,
+                table_name="enterprise_incidents_embeddings",
+                department=dept,
+            )
+    except Exception:
+        pass
+
+
+@asynccontextmanager
+async def _lifespan(_app: FastAPI):
+    _auto_seed_demo_if_empty()
+    yield
+
+
 app = FastAPI(
     title="DataSentinel AI API",
     version=__version__,
     description="Plug-and-Play 6-Agent Data Analysis Platform (Structured, Semi-Structured & Unstructured)",
+    lifespan=_lifespan,
 )
+
+_default_origins = [
+    "http://localhost:5180",
+    "http://127.0.0.1:5180",
+    "http://localhost:5173",
+    "http://127.0.0.1:5173",
+    "http://localhost:4173",
+    "http://127.0.0.1:4173",
+    "http://localhost:3000",
+]
+_extra_origins = [o.strip() for o in get_settings().cors_origins.split(",") if o.strip()]
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[
-        "http://localhost:5180",
-        "http://127.0.0.1:5180",
-        "http://localhost:5173",
-        "http://127.0.0.1:5173",
-        "http://localhost:4173",
-        "http://127.0.0.1:4173",
-        "http://localhost:3000",
-    ],
+    allow_origins=_default_origins + _extra_origins,
+    allow_origin_regex=r"https://.*\.vercel\.app",
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
