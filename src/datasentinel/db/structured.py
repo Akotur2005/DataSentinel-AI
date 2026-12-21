@@ -1,10 +1,16 @@
 """Plug-and-play connector for structured (SQL / relational) data sources."""
 
+import hashlib
+import os
+import tempfile
 import time
 from decimal import Decimal
+from pathlib import Path
 from threading import Lock
 from typing import Any
+from urllib.parse import quote, urlparse
 
+import httpx
 from sqlalchemy import create_engine, inspect, text
 from sqlalchemy.engine import Engine, make_url
 
@@ -13,6 +19,10 @@ from datasentinel.config import resolve_container_uri
 SYSTEM_SCHEMAS = {"pg_catalog", "information_schema", "mysql", "performance_schema", "sys"}
 _ENGINE_CACHE: dict[str, Engine] = {}
 _ENGINE_LOCK = Lock()
+_REMOTE_SQLITE_LOCK = Lock()
+_REMOTE_SQLITE_MAGIC = b"SQLite format 3\x00"
+_REMOTE_SQLITE_TTL_SECONDS = 900.0
+_REMOTE_SQLITE_MAX_BYTES = 100 * 1024 * 1024
 
 
 def clear_engine_cache() -> None:
@@ -27,9 +37,90 @@ def clear_engine_cache() -> None:
             pass
 
 
+def _is_remote_sqlite_uri(uri: str) -> bool:
+    return uri.strip().lower().startswith(("http://", "https://"))
+
+
+def _to_raw_download_url(uri: str) -> str:
+    cleaned = uri.strip()
+    parsed = urlparse(cleaned)
+    if parsed.netloc.lower() == "github.com":
+        parts = [p for p in parsed.path.split("/") if p]
+        if len(parts) >= 4 and parts[2] == "blob":
+            raw_path = "/" + "/".join([parts[0], parts[1], *parts[3:]])
+            return parsed._replace(
+                netloc="raw.githubusercontent.com",
+                path=raw_path,
+                query="",
+                fragment="",
+            ).geturl()
+    return cleaned
+
+
+def _ro_sqlite_uri(cache_path: Path) -> str:
+    return f"sqlite:///file:{quote(cache_path.resolve().as_posix())}?mode=ro&uri=true"
+
+
+def _resolve_remote_sqlite_uri(uri: str) -> str:
+    """Download and cache a remote read-only SQLite file over HTTP(S)."""
+    raw_url = _to_raw_download_url(uri)
+    parsed = urlparse(raw_url)
+    if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc:
+        raise ValueError(f"Unsupported remote SQLite URL: {uri}")
+
+    cache_dir = Path(tempfile.gettempdir()) / "datasentinel_remote_sqlite"
+    digest = hashlib.sha256(raw_url.encode("utf-8")).hexdigest()[:24]
+    cache_path = cache_dir / f"{digest}.db"
+    now = time.time()
+
+    with _REMOTE_SQLITE_LOCK:
+        if cache_path.exists() and cache_path.stat().st_size >= 100:
+            if (now - cache_path.stat().st_mtime) < _REMOTE_SQLITE_TTL_SECONDS:
+                return _ro_sqlite_uri(cache_path)
+
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        tmp_path = cache_dir / f"{digest}.tmp"
+        total = 0
+        header = b""
+        try:
+            with httpx.stream("GET", raw_url, follow_redirects=True, timeout=20.0) as resp:
+                resp.raise_for_status()
+                with tmp_path.open("wb") as fh:
+                    for chunk in resp.iter_bytes(chunk_size=65536):
+                        if not chunk:
+                            continue
+                        if len(header) < len(_REMOTE_SQLITE_MAGIC):
+                            need = len(_REMOTE_SQLITE_MAGIC) - len(header)
+                            header += chunk[:need]
+                            if len(header) == len(_REMOTE_SQLITE_MAGIC) and header != _REMOTE_SQLITE_MAGIC:
+                                raise ValueError(
+                                    "Remote URL did not return a valid SQLite database file "
+                                    "(for GitHub files, link directly to the .db/.sqlite file)."
+                                )
+                        total += len(chunk)
+                        if total > _REMOTE_SQLITE_MAX_BYTES:
+                            raise ValueError(
+                                f"Remote SQLite database exceeds {_REMOTE_SQLITE_MAX_BYTES // (1024 * 1024)} MB limit."
+                            )
+                        fh.write(chunk)
+            if len(header) < len(_REMOTE_SQLITE_MAGIC) or header != _REMOTE_SQLITE_MAGIC:
+                raise ValueError("Remote URL did not return a valid SQLite database file.")
+            os.replace(tmp_path, cache_path)
+        finally:
+            if tmp_path.exists():
+                try:
+                    tmp_path.unlink()
+                except OSError:
+                    pass
+
+    return _ro_sqlite_uri(cache_path)
+
+
 def normalize_structured_uri(uri: str) -> str:
-    """Normalize standard postgres://, postgresql://, and mysql:// URIs to installed drivers."""
+    """Normalize postgres://, postgresql://, mysql://, and remote HTTP(S) SQLite URIs."""
     cleaned = resolve_container_uri(uri)
+    if _is_remote_sqlite_uri(cleaned):
+        return _resolve_remote_sqlite_uri(cleaned)
     if cleaned.startswith("postgres://"):
         return "postgresql+psycopg://" + cleaned[len("postgres://") :]
     if cleaned.startswith("postgresql://"):
@@ -51,6 +142,12 @@ def _serialize_value(value: Any) -> Any:
 
 def mask_uri(uri: str) -> str:
     """Return a display-safe connection string with password masked."""
+    if _is_remote_sqlite_uri(uri):
+        parsed = urlparse(uri.strip())
+        if parsed.password:
+            netloc = parsed.netloc.replace(f":{parsed.password}@", ":****@")
+            return parsed._replace(netloc=netloc).geturl()
+        return uri.strip()
     try:
         url = make_url(normalize_structured_uri(uri))
         return url.render_as_string(hide_password=True)
@@ -60,6 +157,8 @@ def mask_uri(uri: str) -> str:
 
 def detect_dialect(uri: str) -> str:
     """Identify the SQL dialect name from a SQLAlchemy URI."""
+    if _is_remote_sqlite_uri(uri):
+        return "sqlite"
     try:
         return make_url(normalize_structured_uri(uri)).get_backend_name()
     except Exception:

@@ -147,3 +147,74 @@ def test_https_json_semi_structured_source(monkeypatch) -> None:
     )
     assert agg_rows[0]["_id"] == "electronics"
     assert agg_rows[0]["total_price"] == 1200.0
+
+
+def test_https_remote_sqlite_structured_source(tmp_path: Path, monkeypatch) -> None:
+    from contextlib import contextmanager
+    import httpx
+    from datasentinel.db.structured import (
+        detect_dialect,
+        execute_readonly_sql,
+        get_structured_schema,
+        mask_uri,
+        preview_structured_entity,
+        test_structured_connection,
+    )
+
+    sample_db = tmp_path / "remote_retail.db"
+    _create_sample_sqlite(sample_db)
+    db_bytes = sample_db.read_bytes()
+
+    cache_root = tmp_path / "tmp_cache"
+    cache_root.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr("datasentinel.db.structured.tempfile.gettempdir", lambda: str(cache_root))
+
+    requested_urls: list[str] = []
+
+    @contextmanager
+    def _fake_stream(method: str, url: str, **kwargs):
+        requested_urls.append(url)
+        payload = db_bytes if "retail.sqlite" in url else b"<html>not sqlite</html>"
+
+        class _Resp:
+            def raise_for_status(self) -> None:
+                pass
+
+            def iter_bytes(self, chunk_size: int = 65536):
+                for i in range(0, len(payload), chunk_size):
+                    yield payload[i : i + chunk_size]
+
+        yield _Resp()
+
+    monkeypatch.setattr(httpx, "stream", _fake_stream)
+
+    github_blob_url = "https://github.com/acme/demo/blob/main/retail.sqlite"
+    assert detect_dialect(github_blob_url) == "sqlite"
+    assert mask_uri(github_blob_url) == github_blob_url
+    assert requested_urls == []
+
+    chk = test_structured_connection(github_blob_url)
+    assert chk["connected"] is True
+    assert chk["dialect"] == "sqlite"
+    assert chk["tables"] == ["inventory"]
+    assert requested_urls == ["https://raw.githubusercontent.com/acme/demo/main/retail.sqlite"]
+
+    schema = get_structured_schema(github_blob_url)
+    assert "inventory" in schema["entities"]
+
+    preview = preview_structured_entity(github_blob_url, "inventory", limit=2)
+    assert len(preview) == 2
+
+    cols, rows, _elapsed = execute_readonly_sql(
+        github_blob_url,
+        "SELECT category, stock FROM inventory ORDER BY stock DESC",
+    )
+    assert cols == ["category", "stock"]
+    assert rows[0]["category"] == "Cables"
+    assert rows[0]["stock"] == 120
+    # Cached locally on second/subsequent reads without re-downloading
+    assert len(requested_urls) == 1
+
+    bad_chk = test_structured_connection("https://example.com/not_a_db.html")
+    assert bad_chk["connected"] is False
+    assert "valid SQLite" in (bad_chk["error"] or "")

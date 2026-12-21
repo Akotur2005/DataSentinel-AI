@@ -3037,7 +3037,7 @@ export default function App() {
                     onChange={(e) => setAddUri(e.target.value)}
                     placeholder={
                       addType === "structured"
-                        ? "mysql://... or postgres://... or sqlite:///..."
+                        ? "postgres://..., mysql://..., or https://.../database.sqlite"
                         : addType === "semi_structured"
                         ? "https://dummyjson.com/products or mongodb://..."
                         : "Write URI: postgresql://user:pass@host:5432/db"
