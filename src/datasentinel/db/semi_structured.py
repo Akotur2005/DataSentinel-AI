@@ -10,9 +10,11 @@ import re
 import time
 from decimal import Decimal
 from pathlib import Path
+from threading import Lock
 from typing import Any
 from urllib.parse import urlparse
 
+import httpx
 from pymongo import MongoClient
 
 from datasentinel.config import resolve_container_uri
@@ -41,6 +43,8 @@ def mask_semi_uri(uri: str) -> str:
     if uri.startswith("json://"):
         return uri
     parsed = urlparse(uri)
+    if parsed.scheme in {"http", "https"}:
+        return f"{parsed.scheme}://{parsed.netloc}{parsed.path}"
     if parsed.password:
         netloc = parsed.netloc.replace(f":{parsed.password}@", ":****@")
         return parsed._replace(netloc=netloc).geturl()
@@ -48,12 +52,58 @@ def mask_semi_uri(uri: str) -> str:
 
 
 def _is_json_source(uri: str) -> bool:
-    return uri.startswith("json://")
+    return uri.startswith(("json://", "http://", "https://"))
 
 
 def _resolve_json_path(uri: str) -> Path:
     raw = uri[len("json://") :]
     return Path(raw).expanduser().resolve()
+
+
+_HTTP_JSON_LOCK = Lock()
+_HTTP_JSON_CACHE: dict[str, tuple[float, dict[str, list[dict[str, Any]]]]] = {}
+_HTTP_JSON_TTL_SECONDS = 120.0
+
+
+def _load_http_json_entities(uri: str) -> dict[str, list[dict[str, Any]]]:
+    """Fetch an HTTPS/HTTP JSON endpoint and map arrays/collections into semi-structured entities."""
+    now = time.monotonic()
+    with _HTTP_JSON_LOCK:
+        cached = _HTTP_JSON_CACHE.get(uri)
+        if cached and (now - cached[0]) < _HTTP_JSON_TTL_SECONDS:
+            return cached[1]
+
+    resp = httpx.get(uri, follow_redirects=True, timeout=10.0)
+    resp.raise_for_status()
+    parsed = resp.json()
+
+    stem = Path(urlparse(uri).path.rstrip("/") or "records").stem or "records"
+    entities: dict[str, list[dict[str, Any]]] = {}
+    if isinstance(parsed, list):
+        entities[stem] = [r if isinstance(r, dict) else {"value": r} for r in parsed]
+    elif isinstance(parsed, dict):
+        list_keys = {
+            str(k): [r if isinstance(r, dict) else {"value": r} for r in v]
+            for k, v in parsed.items()
+            if isinstance(v, list) and v and all(isinstance(item, dict) for item in v[:5])
+        }
+        if list_keys:
+            entities = list_keys
+        else:
+            entities[stem] = [parsed]
+    else:
+        entities[stem] = [{"value": parsed}]
+
+    with _HTTP_JSON_LOCK:
+        _HTTP_JSON_CACHE[uri] = (time.monotonic(), entities)
+    return entities
+
+
+def _load_semi_json_entities(uri: str) -> dict[str, list[dict[str, Any]]]:
+    """Load JSON/JSONL entities from either a local json:// path or an HTTPS/HTTP JSON URL."""
+    if uri.startswith(("http://", "https://")):
+        return _load_http_json_entities(uri)
+    return _load_json_entities(_resolve_json_path(uri))
 
 
 def _load_json_entities(path: Path) -> dict[str, list[dict[str, Any]]]:
@@ -125,7 +175,7 @@ def test_semi_structured_connection(uri: str) -> dict[str, Any]:
     """Verify connectivity to a semi-structured source (MongoDB or JSON/JSONL)."""
     if _is_json_source(uri):
         try:
-            entities = _load_json_entities(_resolve_json_path(uri))
+            entities = _load_semi_json_entities(uri)
             return {
                 "connected": True,
                 "kind": "json",
@@ -176,7 +226,7 @@ def get_semi_structured_summary(uri: str) -> dict[str, Any]:
     """Discover all collections/files and record counts dynamically."""
     if _is_json_source(uri):
         try:
-            entities = _load_json_entities(_resolve_json_path(uri))
+            entities = _load_semi_json_entities(uri)
             counts = {k: len(v) for k, v in entities.items()}
             return {
                 "connected": True,
@@ -224,7 +274,7 @@ def get_semi_structured_summary(uri: str) -> dict[str, Any]:
 def get_semi_structured_schema(uri: str) -> dict[str, Any]:
     """Infer dynamic field schemas from sample documents of every discovered entity."""
     if _is_json_source(uri):
-        entities = _load_json_entities(_resolve_json_path(uri))
+        entities = _load_semi_json_entities(uri)
         schema = {name: _infer_fields(docs) for name, docs in entities.items()}
         kind = "json"
     else:
@@ -262,7 +312,7 @@ def preview_semi_structured_entity(
     """Preview sample records from any discovered semi-structured entity."""
     safe_limit = max(1, min(limit, 50))
     if _is_json_source(uri):
-        entities = _load_json_entities(_resolve_json_path(uri))
+        entities = _load_semi_json_entities(uri)
         if entity not in entities:
             raise ValueError(f"Entity '{entity}' was not found. Available: {sorted(entities.keys())}")
         return [_serialize_doc(doc) for doc in entities[entity][:safe_limit]]
@@ -488,7 +538,7 @@ def execute_readonly_semi_structured(
     start = time.perf_counter()
 
     if _is_json_source(uri):
-        entities = _load_json_entities(_resolve_json_path(uri))
+        entities = _load_semi_json_entities(uri)
         if collection not in entities:
             raise ValueError(f"Collection '{collection}' not found.")
         docs = entities[collection]

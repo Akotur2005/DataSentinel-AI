@@ -3157,7 +3157,7 @@ export default function App() {
                       addType === "structured"
                         ? "mysql://... or postgres://... or sqlite:///..."
                         : addType === "semi_structured"
-                        ? "mongodb://... or json://C:/path/to/folder"
+                        ? "https://dummyjson.com/products or mongodb://..."
                         : "Write URI: postgresql://user:pass@host:5432/db"
                     }
                   />

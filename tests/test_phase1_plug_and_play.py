@@ -95,3 +95,55 @@ def test_resolve_container_uri_rewrites_localhost_only_in_container(monkeypatch)
     monkeypatch.delenv("DOCKER_CONTAINER", raising=False)
     monkeypatch.setattr("datasentinel.config.os.path.exists", lambda _p: False)
     assert resolve_container_uri("mongodb://localhost:27017/sales") == "mongodb://localhost:27017/sales"
+
+
+def test_https_json_semi_structured_source(monkeypatch) -> None:
+    import httpx
+    from datasentinel.db.semi_structured import (
+        execute_readonly_semi_structured,
+        get_semi_structured_schema,
+        preview_semi_structured_entity,
+        test_semi_structured_connection,
+    )
+
+    class _FakeResp:
+        def raise_for_status(self) -> None:
+            pass
+
+        def json(self):
+            return {
+                "products": [
+                    {"id": 1, "title": "Laptop", "category": "electronics", "price": 1200.0},
+                    {"id": 2, "title": "Desk", "category": "furniture", "price": 450.0},
+                    {"id": 3, "title": "Chair", "category": "furniture", "price": 250.0},
+                ],
+                "total": 3,
+            }
+
+    monkeypatch.setattr(httpx, "get", lambda *a, **kw: _FakeResp())
+    url = "https://example.com/products"
+
+    chk = test_semi_structured_connection(url)
+    assert chk["connected"] is True
+    assert chk["kind"] == "json"
+    assert chk["entities"] == ["products"]
+
+    schema = get_semi_structured_schema(url)
+    assert "products" in schema["entities"]
+
+    rows_preview = preview_semi_structured_entity(url, "products", limit=2)
+    assert len(rows_preview) == 2
+
+    agg_rows, _ = execute_readonly_semi_structured(
+        url,
+        {
+            "collection": "products",
+            "operation": "aggregate",
+            "pipeline": [
+                {"$group": {"_id": "$category", "total_price": {"$sum": "$price"}}},
+                {"$sort": {"total_price": -1}},
+            ],
+        },
+    )
+    assert agg_rows[0]["_id"] == "electronics"
+    assert agg_rows[0]["total_price"] == 1200.0
