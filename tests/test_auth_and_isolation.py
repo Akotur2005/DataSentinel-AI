@@ -247,3 +247,56 @@ def test_gmail_otp_signup_and_passwordless_login(monkeypatch: pytest.MonkeyPatch
         for k in ("REQUIRE_EMAIL_OTP", "SMTP_USER", "SMTP_APP_PASSWORD", "SMTP_FROM_EMAIL"):
             monkeypatch.delenv(k, raising=False)
         get_settings.cache_clear()
+
+
+def test_https_email_webhook_on_render(monkeypatch: pytest.MonkeyPatch) -> None:
+    import httpx
+
+    captured: list[dict] = []
+
+    class _FakeResp:
+        status_code = 200
+        text = '{"ok":true}'
+
+        def raise_for_status(self) -> None:
+            pass
+
+    def _fake_post(url: str, json: dict, **kwargs):
+        captured.append({"url": url, "json": json, **kwargs})
+        return _FakeResp()
+
+    monkeypatch.setattr(httpx, "post", _fake_post)
+    monkeypatch.setenv("RENDER", "true")
+    monkeypatch.setenv("SMTP_USER", "aryankotur69@gmail.com")
+    monkeypatch.setenv("SMTP_APP_PASSWORD", "blocked-on-render-free")
+    get_settings.cache_clear()
+    try:
+        client = TestClient(app)
+        # On Render Free without HTTPS email webhook/Brevo, SMTP-only does not block signup
+        cfg_no_https = client.get("/api/v1/auth/config").json()
+        assert cfg_no_https["email_otp_enabled"] is False
+        assert cfg_no_https["email_otp_required"] is False
+
+        # Once EMAIL_WEBHOOK_URL is set, HTTPS OTP activates automatically on Render
+        monkeypatch.setenv("EMAIL_WEBHOOK_URL", "https://script.google.com/macros/s/demo/exec")
+        monkeypatch.setenv("EMAIL_WEBHOOK_SECRET", "top-secret")
+        get_settings.cache_clear()
+
+        cfg_https = client.get("/api/v1/auth/config").json()
+        assert cfg_https["email_otp_enabled"] is True
+        assert cfg_https["email_otp_required"] is True
+
+        res = client.post(
+            "/api/v1/auth/send-code",
+            json={"email": "koturaryan@gmail.com", "purpose": "signup"},
+        )
+        assert res.status_code == 200
+        assert len(captured) == 1
+        assert captured[0]["url"] == "https://script.google.com/macros/s/demo/exec"
+        assert captured[0]["follow_redirects"] is True
+        assert captured[0]["json"]["to"] == "koturaryan@gmail.com"
+        assert captured[0]["json"]["secret"] == "top-secret"
+    finally:
+        for k in ("RENDER", "SMTP_USER", "SMTP_APP_PASSWORD", "EMAIL_WEBHOOK_URL", "EMAIL_WEBHOOK_SECRET"):
+            monkeypatch.delenv(k, raising=False)
+        get_settings.cache_clear()
