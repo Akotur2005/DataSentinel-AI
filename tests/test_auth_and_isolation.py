@@ -179,9 +179,9 @@ def test_gmail_otp_signup_and_passwordless_login(monkeypatch: pytest.MonkeyPatch
 
     monkeypatch.setattr(smtplib, "SMTP", _FakeSMTP)
     monkeypatch.setenv("REQUIRE_EMAIL_OTP", "true")
-    monkeypatch.setenv("SMTP_USER", "aryankotur6@gmail.com")
+    monkeypatch.setenv("SMTP_USER", "aryankotur69@gmail.com")
     monkeypatch.setenv("SMTP_APP_PASSWORD", "abcd efgh ijkl mnop")
-    monkeypatch.setenv("SMTP_FROM_EMAIL", "aryankotur6@gmail.com")
+    monkeypatch.setenv("SMTP_FROM_EMAIL", "aryankotur69@gmail.com")
     get_settings.cache_clear()
     try:
         client = TestClient(app)
@@ -204,7 +204,7 @@ def test_gmail_otp_signup_and_passwordless_login(monkeypatch: pytest.MonkeyPatch
         )
         assert sc.status_code == 200
         assert len(sent_messages) == 1
-        assert "aryankotur6@gmail.com" in sent_messages[0]["from"]
+        assert "aryankotur69@gmail.com" in sent_messages[0]["from"]
         m = re.search(r"(\d{6})", sent_messages[0]["subject"])
         assert m is not None
         signup_code = m.group(1)

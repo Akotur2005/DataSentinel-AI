@@ -23,9 +23,9 @@ services:
       - key: SMTP_PORT
         value: "587"
       - key: SMTP_USER
-        value: aryankotur6@gmail.com
+        value: aryankotur69@gmail.com
       - key: SMTP_FROM_EMAIL
-        value: aryankotur6@gmail.com
+        value: aryankotur69@gmail.com
       - key: SMTP_APP_PASSWORD
         sync: false
       - key: DATASENTINEL_SECRET_KEY
