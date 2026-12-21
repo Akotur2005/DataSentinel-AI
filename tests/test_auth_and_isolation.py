@@ -146,3 +146,89 @@ def test_per_user_isolation_across_sources_glossary_logs_and_reports(tmp_path: P
     assert client.get(f"/api/v1/reports/{rep_res['report_id']}").status_code == 200
     assert len(client.get("/api/v1/reports", headers=hdr_a).json()["reports"]) == 1
     assert len(client.get("/api/v1/reports", headers=hdr_b).json()["reports"]) == 0
+
+
+def test_audit_pg_uri_postgres_adapter(monkeypatch: pytest.MonkeyPatch) -> None:
+    import psycopg
+    from datasentinel.db import audit
+
+    mem = sqlite3.connect(":memory:")
+    mem.row_factory = sqlite3.Row
+
+    class _FakePgCur:
+        def __init__(self, cur: sqlite3.Cursor, row_override: dict | None = None) -> None:
+            self._cur = cur
+            self._override = row_override
+            self.rowcount = cur.rowcount
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def fetchone(self):
+            if self._override is not None:
+                return self._override
+            r = self._cur.fetchone()
+            return dict(r) if r is not None else None
+
+        def fetchall(self):
+            return [dict(r) for r in self._cur.fetchall()]
+
+        def executemany(self, sql_str: str, seq):
+            self._cur.executemany(sql_str.replace("%s", "?"), seq)
+
+    class _FakePgConn:
+        def __init__(self, sq_conn: sqlite3.Connection) -> None:
+            self._sq = sq_conn
+
+        def execute(self, sql_str: str, params=()):
+            s = (
+                sql_str.replace("SERIAL PRIMARY KEY", "INTEGER PRIMARY KEY AUTOINCREMENT")
+                .replace("DOUBLE PRECISION", "REAL")
+                .replace("%s", "?")
+            )
+            returning_col = None
+            for col in ("run_id", "term_id"):
+                suffix = f" RETURNING {col}"
+                if s.endswith(suffix):
+                    s = s[: -len(suffix)]
+                    returning_col = col
+            cur = self._sq.execute(s, params)
+            override = {returning_col: cur.lastrowid} if returning_col else None
+            return _FakePgCur(cur, row_override=override)
+
+        def cursor(self):
+            return _FakePgCur(self._sq.cursor())
+
+        def commit(self) -> None:
+            self._sq.commit()
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(psycopg, "connect", lambda *a, **kw: _FakePgConn(mem))
+    monkeypatch.setenv("AUDIT_PG_URI", "postgres://user:pass@ep-demo.neon.tech/neondb?sslmode=require")
+    get_settings.cache_clear()
+    audit._PG_INIT_DONE.clear()
+    try:
+        u = audit.create_user("persist@example.com", "Persist User", "scrypt$00$00")
+        assert u["email"] == "persist@example.com"
+        fetched = audit.get_user_by_email("persist@example.com")
+        assert fetched is not None and fetched["user_id"] == u["user_id"]
+
+        audit.replace_saved_sources(
+            [{"id": "sql-1", "source_type": "structured", "name": "Cloud SQL", "uri": "sqlite:///a.db"}],
+            user_id=u["user_id"],
+        )
+        loaded = audit.load_saved_sources(user_id=u["user_id"])
+        assert len(loaded) == 1 and loaded[0]["name"] == "Cloud SQL"
+
+        term = audit.add_glossary_term("VIP", "spend > 1000", "Sales")
+        assert term["term_id"] >= 1
+    finally:
+        monkeypatch.setenv("AUDIT_PG_URI", "")
+        get_settings.cache_clear()
+        audit._PG_INIT_DONE.clear()
+        mem.close()

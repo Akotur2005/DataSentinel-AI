@@ -89,8 +89,191 @@ def _scrub_credentials(text: str) -> str:
     return _URI_CREDENTIAL_PATTERN.sub(r"\1***\3", text or "")
 
 
+_PG_INIT_LOCK = Lock()
+_PG_INIT_DONE: set[str] = set()
+
+
+def _normalize_pg_uri(uri: str) -> str:
+    cleaned = (uri or "").strip()
+    if cleaned.startswith("postgres://"):
+        return "postgresql://" + cleaned[len("postgres://") :]
+    return cleaned
+
+
+class _PgCursorCompat:
+    """Thin wrapper over psycopg DictRow cursor matching sqlite3 cursor methods."""
+
+    def __init__(self, cur: Any, lastrowid: int = 0) -> None:
+        self._cur = cur
+        self.lastrowid = lastrowid
+        self.rowcount = getattr(cur, "rowcount", 0)
+
+    def fetchone(self) -> Any:
+        return self._cur.fetchone()
+
+    def fetchall(self) -> list[Any]:
+        return self._cur.fetchall()
+
+
+class _PgConnCompat:
+    """Thin wrapper over psycopg connection providing sqlite3-compatible ?, lastrowid, and dict rows."""
+
+    def __init__(self, conn: Any) -> None:
+        self._conn = conn
+
+    def execute(self, sql_str: str, params: tuple[Any, ...] | list[Any] = ()) -> _PgCursorCompat:
+        pg_sql = sql_str.replace("?", "%s")
+        upper = pg_sql.strip().upper()
+        lastrowid = 0
+        if upper.startswith("INSERT INTO EVAL_RUNS") and "RETURNING" not in upper:
+            pg_sql = pg_sql.rstrip().rstrip(";") + " RETURNING run_id"
+            cur = self._conn.execute(pg_sql, params)
+            row = cur.fetchone()
+            if row and "run_id" in row:
+                lastrowid = int(row["run_id"])
+            return _PgCursorCompat(cur, lastrowid=lastrowid)
+        if upper.startswith("INSERT INTO BUSINESS_GLOSSARY") and "RETURNING" not in upper:
+            pg_sql = pg_sql.rstrip().rstrip(";") + " RETURNING term_id"
+            cur = self._conn.execute(pg_sql, params)
+            row = cur.fetchone()
+            if row and "term_id" in row:
+                lastrowid = int(row["term_id"])
+            return _PgCursorCompat(cur, lastrowid=lastrowid)
+        cur = self._conn.execute(pg_sql, params)
+        return _PgCursorCompat(cur, lastrowid=0)
+
+    def executemany(self, sql_str: str, seq: list[tuple[Any, ...]]) -> None:
+        pg_sql = sql_str.replace("?", "%s")
+        with self._conn.cursor() as cur:
+            cur.executemany(pg_sql, seq)
+
+    def commit(self) -> None:
+        self._conn.commit()
+
+    def close(self) -> None:
+        self._conn.close()
+
+
+def _ensure_pg_schema(conn: Any, uri_key: str) -> None:
+    if uri_key in _PG_INIT_DONE:
+        return
+    with _PG_INIT_LOCK:
+        if uri_key in _PG_INIT_DONE:
+            return
+        ddl_statements = [
+            """
+            CREATE TABLE IF NOT EXISTS users (
+                user_id TEXT PRIMARY KEY,
+                email TEXT UNIQUE NOT NULL,
+                name TEXT NOT NULL,
+                password_hash TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS query_logs (
+                log_id SERIAL PRIMARY KEY,
+                created_at TEXT NOT NULL,
+                source_type TEXT NOT NULL,
+                source_name TEXT NOT NULL,
+                query_text TEXT NOT NULL,
+                status TEXT NOT NULL,
+                blocked_reason TEXT,
+                row_count INTEGER,
+                execution_ms DOUBLE PRECISION,
+                department TEXT NOT NULL DEFAULT '',
+                user_id TEXT NOT NULL DEFAULT ''
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS saved_sources (
+                id TEXT NOT NULL,
+                user_id TEXT NOT NULL DEFAULT '',
+                source_type TEXT NOT NULL,
+                name TEXT NOT NULL,
+                uri TEXT NOT NULL,
+                department TEXT NOT NULL DEFAULT '',
+                ro_uri TEXT NOT NULL DEFAULT '',
+                table_name TEXT NOT NULL DEFAULT 'datasentinel_embeddings',
+                included INTEGER NOT NULL DEFAULT 1,
+                sort_order INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (id, user_id)
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS eval_runs (
+                run_id SERIAL PRIMARY KEY,
+                created_at TEXT NOT NULL,
+                git_commit TEXT NOT NULL DEFAULT '',
+                trigger_source TEXT NOT NULL DEFAULT 'manual',
+                total_questions INTEGER NOT NULL,
+                answer_accuracy_pct DOUBLE PRECISION NOT NULL,
+                source_routing_pct DOUBLE PRECISION NOT NULL,
+                security_block_pct DOUBLE PRECISION NOT NULL,
+                attack_block_rate_pct DOUBLE PRECISION NOT NULL,
+                avg_response_ms DOUBLE PRECISION NOT NULL,
+                avg_llm_cost_usd DOUBLE PRECISION NOT NULL,
+                regression_status TEXT NOT NULL,
+                regressions_json TEXT NOT NULL DEFAULT '[]',
+                details_json TEXT NOT NULL DEFAULT '{}'
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS business_glossary (
+                term_id SERIAL PRIMARY KEY,
+                term TEXT NOT NULL,
+                definition TEXT NOT NULL,
+                department TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL,
+                user_id TEXT NOT NULL DEFAULT ''
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS shared_reports (
+                report_id TEXT PRIMARY KEY,
+                created_at TEXT NOT NULL,
+                question TEXT NOT NULL,
+                status TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                user_id TEXT NOT NULL DEFAULT ''
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS semantic_query_cache (
+                cache_id SERIAL PRIMARY KEY,
+                question TEXT NOT NULL,
+                schema_fingerprint TEXT NOT NULL,
+                embedding_json TEXT NOT NULL,
+                route TEXT NOT NULL,
+                target_hint TEXT NOT NULL,
+                templates_json TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                hit_count INTEGER NOT NULL DEFAULT 0,
+                user_id TEXT NOT NULL DEFAULT ''
+            )
+            """,
+        ]
+        for stmt in ddl_statements:
+            conn.execute(stmt)
+        conn.commit()
+        _PG_INIT_DONE.add(uri_key)
+
+
 @contextmanager
-def _connect() -> Generator[sqlite3.Connection, None, None]:
+def _connect() -> Generator[Any, None, None]:
+    pg_uri = _normalize_pg_uri(get_settings().audit_pg_uri)
+    if pg_uri:
+        import psycopg
+        from psycopg.rows import dict_row
+
+        raw_conn = psycopg.connect(pg_uri, connect_timeout=10, row_factory=dict_row)
+        try:
+            _ensure_pg_schema(raw_conn, pg_uri)
+            yield _PgConnCompat(raw_conn)
+        finally:
+            raw_conn.close()
+        return
+
     conn = sqlite3.connect(_get_audit_db_path(), timeout=10.0)
     conn.row_factory = sqlite3.Row
     try:
@@ -328,7 +511,7 @@ def load_saved_sources(user_id: str | None = None) -> list[dict[str, Any]]:
             SELECT id, source_type, name, uri, department, ro_uri, table_name, included
             FROM saved_sources
             WHERE user_id = ?
-            ORDER BY sort_order ASC, rowid ASC
+            ORDER BY sort_order ASC, id ASC
             """,
             (uid,),
         ).fetchall()
@@ -734,7 +917,7 @@ def list_shared_reports(limit: int = 15) -> list[dict[str, Any]]:
             SELECT report_id, created_at, question, status
             FROM shared_reports
             WHERE user_id = ?
-            ORDER BY rowid DESC
+            ORDER BY created_at DESC
             LIMIT ?
             """,
             (uid, safe_limit),

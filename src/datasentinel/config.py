@@ -52,6 +52,7 @@ class Settings(BaseSettings):
     api_port: int = 8000
     api_base_url: str = "http://127.0.0.1:8000"
     audit_db_path: str = "data/audit_logs.db"
+    audit_pg_uri: str = ""
     cors_origins: str = ""
     auto_seed_demo: bool = False
     require_auth: bool = False
