@@ -150,6 +150,10 @@ def init_pgvector_table(
     conn_str = normalize_pg_psycopg_uri(write_uri)
     with psycopg.connect(conn_str, connect_timeout=5) as conn:
         with conn.cursor() as cur:
+            try:
+                cur.execute("CREATE EXTENSION IF NOT EXISTS vector")
+            except Exception:
+                conn.rollback()
             cur.execute(
                 sql.SQL(
                     """
