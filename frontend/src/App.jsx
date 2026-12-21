@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { api } from "./api";
+import { api, clearAuthToken, getAuthToken, setAuthToken } from "./api";
 
 const PUBLIC_STRUCTURED_SAMPLE = {
   name: "RNAcentral Public Read-Only PostgreSQL",
@@ -20,6 +20,16 @@ const SAVED_CHATS_STORAGE_KEY = "datasentinel_saved_chats_v1";
 const ACTIVE_SECTION_KEY = "datasentinel_active_section_v1";
 const CUSTOM_SECTIONS_KEY = "datasentinel_custom_sections_v1";
 const DEV_MODE_STORAGE_KEY = "datasentinel_dev_mode_v1";
+
+let _activeUserScope = "";
+
+function setActiveUserScope(userId) {
+  _activeUserScope = String(userId || "").trim();
+}
+
+function scopedKey(baseKey) {
+  return _activeUserScope ? `${baseKey}__${_activeUserScope}` : baseKey;
+}
 
 function loadDevMode() {
   try {
@@ -43,7 +53,7 @@ function formatSectionLabel(dept) {
 
 function loadCustomSections() {
   try {
-    const raw = window.localStorage.getItem(CUSTOM_SECTIONS_KEY);
+    const raw = window.localStorage.getItem(scopedKey(CUSTOM_SECTIONS_KEY));
     const parsed = raw ? JSON.parse(raw) : [];
     return Array.isArray(parsed) ? parsed : [];
   } catch {
@@ -53,10 +63,11 @@ function loadCustomSections() {
 
 function loadStoredSessionId() {
   try {
-    const existing = window.localStorage.getItem(SESSION_STORAGE_KEY);
+    const key = scopedKey(SESSION_STORAGE_KEY);
+    const existing = window.localStorage.getItem(key);
     if (existing && existing.trim()) return existing.trim();
     const created = `sess-${Date.now().toString(36)}`;
-    window.localStorage.setItem(SESSION_STORAGE_KEY, created);
+    window.localStorage.setItem(key, created);
     return created;
   } catch {
     return `sess-${Date.now().toString(36)}`;
@@ -83,7 +94,7 @@ function compactTurns(turns) {
 
 function loadStoredChatHistory() {
   try {
-    const raw = window.localStorage.getItem(CHAT_STORAGE_KEY);
+    const raw = window.localStorage.getItem(scopedKey(CHAT_STORAGE_KEY));
     const parsed = raw ? JSON.parse(raw) : [];
     return Array.isArray(parsed) ? parsed : [];
   } catch {
@@ -93,7 +104,7 @@ function loadStoredChatHistory() {
 
 function saveChatHistory(turns) {
   try {
-    window.localStorage.setItem(CHAT_STORAGE_KEY, JSON.stringify(compactTurns(turns)));
+    window.localStorage.setItem(scopedKey(CHAT_STORAGE_KEY), JSON.stringify(compactTurns(turns)));
   } catch {
     // ignore storage quota errors
   }
@@ -101,7 +112,7 @@ function saveChatHistory(turns) {
 
 function loadSavedChats() {
   try {
-    const raw = window.localStorage.getItem(SAVED_CHATS_STORAGE_KEY);
+    const raw = window.localStorage.getItem(scopedKey(SAVED_CHATS_STORAGE_KEY));
     const parsed = raw ? JSON.parse(raw) : [];
     return Array.isArray(parsed) ? parsed : [];
   } catch {
@@ -111,7 +122,10 @@ function loadSavedChats() {
 
 function persistSavedChats(chats) {
   try {
-    window.localStorage.setItem(SAVED_CHATS_STORAGE_KEY, JSON.stringify((chats || []).slice(0, 15)));
+    window.localStorage.setItem(
+      scopedKey(SAVED_CHATS_STORAGE_KEY),
+      JSON.stringify((chats || []).slice(0, 15))
+    );
   } catch {
     // ignore storage quota errors
   }
@@ -1274,12 +1288,21 @@ function SourceList({ sources, onToggle, onRemove }) {
 }
 
 export default function App() {
+  const [authChecked, setAuthChecked] = useState(false);
+  const [authUser, setAuthUser] = useState(null);
+  const [authMode, setAuthMode] = useState("login"); // "login" | "signup"
+  const [authName, setAuthName] = useState("");
+  const [authEmail, setAuthEmail] = useState("");
+  const [authPassword, setAuthPassword] = useState("");
+  const [authError, setAuthError] = useState("");
+  const [authBusy, setAuthBusy] = useState(false);
+
   const [activeTab, setActiveTab] = useState("ask");
   const [activeSection, setActiveSection] = useState(() => {
     try {
-      return window.localStorage.getItem(ACTIVE_SECTION_KEY) || "sales";
+      return window.localStorage.getItem(scopedKey(ACTIVE_SECTION_KEY)) || "general";
     } catch {
-      return "sales";
+      return "general";
     }
   });
   const [customSections, setCustomSections] = useState(() => loadCustomSections());
@@ -1494,6 +1517,7 @@ export default function App() {
   useEffect(() => {
     const match = window.location.pathname.match(/^\/report\/([A-Za-z0-9_-]+)/);
     if (match) {
+      setAuthChecked(true);
       setSharedReportLoading(true);
       api
         .getReport(match[1])
@@ -1502,9 +1526,50 @@ export default function App() {
         .finally(() => setSharedReportLoading(false));
       return;
     }
-    refreshAll();
-    loadLogs();
+
+    const handleUnauthorized = () => {
+      setActiveUserScope("");
+      setAuthUser(null);
+      setConnections(null);
+      setStatus(null);
+      setLogs([]);
+      setMetrics(null);
+      setGlossaryTerms([]);
+      setChatHistory([]);
+      setSavedChats([]);
+      setAskResult(null);
+      setCustomSections([]);
+    };
+    window.addEventListener("datasentinel:unauthorized", handleUnauthorized);
+
+    const token = getAuthToken();
+    if (!token) {
+      setAuthChecked(true);
+      return () => window.removeEventListener("datasentinel:unauthorized", handleUnauthorized);
+    }
+
+    api
+      .me()
+      .then((res) => {
+        if (res?.user?.user_id) {
+          applyAuthenticatedUser(res.user);
+        } else {
+          clearAuthToken();
+        }
+      })
+      .catch(() => {
+        clearAuthToken();
+      })
+      .finally(() => setAuthChecked(true));
+
+    return () => window.removeEventListener("datasentinel:unauthorized", handleUnauthorized);
   }, []);
+
+  useEffect(() => {
+    if (!authUser) return;
+    refreshAll();
+    loadLogs(effectiveSection);
+  }, [authUser?.user_id]);
 
   useEffect(() => {
     if (activeTab !== "explorer" || !selectedStructEntity) {
@@ -1638,7 +1703,7 @@ export default function App() {
         const key = normalizeSectionKey(targetDept);
         setActiveSection(key);
         try {
-          window.localStorage.setItem(ACTIVE_SECTION_KEY, key);
+          window.localStorage.setItem(scopedKey(ACTIVE_SECTION_KEY), key);
         } catch {
           // ignore
         }
@@ -1746,6 +1811,79 @@ export default function App() {
     }
   };
 
+  const applyAuthenticatedUser = (user) => {
+    setActiveUserScope(user.user_id);
+    setAuthUser(user);
+    setConnections(null);
+    setStatus(null);
+    setStatusError("");
+    setConnFeedback(null);
+    setAskError("");
+    setShareUrl("");
+    setShareError("");
+
+    let sec = "general";
+    try {
+      sec = window.localStorage.getItem(scopedKey(ACTIVE_SECTION_KEY)) || "general";
+    } catch {
+      sec = "general";
+    }
+    setActiveSection(sec);
+    setCustomSections(loadCustomSections());
+    const storedHist = loadStoredChatHistory();
+    const storedSaved = loadSavedChats();
+    const sid = loadStoredSessionId();
+    setSessionId(sid);
+    setChatHistory(storedHist);
+    setSavedChats(storedSaved);
+    setActiveTurnId(storedHist.length > 0 ? storedHist[storedHist.length - 1].id : "");
+    setAskResult(storedHist.length > 0 ? storedHist[storedHist.length - 1].result : null);
+    setMemoryTurns(storedHist.length);
+  };
+
+  const handleAuthSubmit = async (e) => {
+    e.preventDefault();
+    setAuthError("");
+    if (!authEmail.trim() || !authPassword) {
+      setAuthError("Please enter your email and password.");
+      return;
+    }
+    if (authMode === "signup" && authPassword.length < 6) {
+      setAuthError("Password must be at least 6 characters.");
+      return;
+    }
+    setAuthBusy(true);
+    try {
+      const res =
+        authMode === "signup"
+          ? await api.signup(authName.trim(), authEmail.trim(), authPassword)
+          : await api.login(authEmail.trim(), authPassword);
+      setAuthToken(res.token);
+      setAuthPassword("");
+      applyAuthenticatedUser(res.user);
+    } catch (err) {
+      setAuthError(err.message || "Authentication failed.");
+    } finally {
+      setAuthBusy(false);
+    }
+  };
+
+  const handleSignOut = () => {
+    clearAuthToken();
+    setActiveUserScope("");
+    setAuthUser(null);
+    setConnections(null);
+    setStatus(null);
+    setLogs([]);
+    setMetrics(null);
+    setGlossaryTerms([]);
+    setChatHistory([]);
+    setSavedChats([]);
+    setAskResult(null);
+    setCustomSections([]);
+    setAuthError("");
+  };
+
   const handleSelectTurn = (turn) => {
     if (!turn?.result) return;
     setActiveTurnId(turn.id);
@@ -1768,8 +1906,8 @@ export default function App() {
     }
     const lastTurn = chat.turns[chat.turns.length - 1];
     try {
-      window.localStorage.setItem(SESSION_STORAGE_KEY, chat.sessionId);
-      window.localStorage.setItem(ACTIVE_SECTION_KEY, chatSec);
+      window.localStorage.setItem(scopedKey(SESSION_STORAGE_KEY), chat.sessionId);
+      window.localStorage.setItem(scopedKey(ACTIVE_SECTION_KEY), chatSec);
     } catch {
       // ignore storage errors
     }
@@ -1801,7 +1939,7 @@ export default function App() {
     });
     if (targetSid === sessionId) {
       try {
-        window.localStorage.removeItem(CHAT_STORAGE_KEY);
+        window.localStorage.removeItem(scopedKey(CHAT_STORAGE_KEY));
       } catch {
         // ignore storage errors
       }
@@ -1822,8 +1960,8 @@ export default function App() {
     }
     const nextSid = `sess-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
     try {
-      window.localStorage.setItem(SESSION_STORAGE_KEY, nextSid);
-      window.localStorage.removeItem(CHAT_STORAGE_KEY);
+      window.localStorage.setItem(scopedKey(SESSION_STORAGE_KEY), nextSid);
+      window.localStorage.removeItem(scopedKey(CHAT_STORAGE_KEY));
     } catch {
       // ignore storage errors
     }
@@ -1849,7 +1987,7 @@ export default function App() {
     }
 
     try {
-      window.localStorage.setItem(ACTIVE_SECTION_KEY, cleanKey);
+      window.localStorage.setItem(scopedKey(ACTIVE_SECTION_KEY), cleanKey);
     } catch {
       // ignore storage errors
     }
@@ -1867,7 +2005,7 @@ export default function App() {
     if (matchingChat && matchingChat.turns?.length > 0) {
       const lastTurn = matchingChat.turns[matchingChat.turns.length - 1];
       try {
-        window.localStorage.setItem(SESSION_STORAGE_KEY, matchingChat.sessionId);
+        window.localStorage.setItem(scopedKey(SESSION_STORAGE_KEY), matchingChat.sessionId);
       } catch {
         // ignore
       }
@@ -1880,8 +2018,8 @@ export default function App() {
     } else {
       const freshSid = `sess-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
       try {
-        window.localStorage.setItem(SESSION_STORAGE_KEY, freshSid);
-        window.localStorage.removeItem(CHAT_STORAGE_KEY);
+        window.localStorage.setItem(scopedKey(SESSION_STORAGE_KEY), freshSid);
+        window.localStorage.removeItem(scopedKey(CHAT_STORAGE_KEY));
       } catch {
         // ignore
       }
@@ -1903,7 +2041,7 @@ export default function App() {
       if (prev.some((c) => c.key === key)) return prev;
       const next = [...prev, { key, label }];
       try {
-        window.localStorage.setItem(CUSTOM_SECTIONS_KEY, JSON.stringify(next));
+        window.localStorage.setItem(scopedKey(CUSTOM_SECTIONS_KEY), JSON.stringify(next));
       } catch {
         // ignore
       }
@@ -1930,7 +2068,7 @@ export default function App() {
       const nextCustom = customSections.filter((c) => c.key !== sec.key);
       setCustomSections(nextCustom);
       try {
-        window.localStorage.setItem(CUSTOM_SECTIONS_KEY, JSON.stringify(nextCustom));
+        window.localStorage.setItem(scopedKey(CUSTOM_SECTIONS_KEY), JSON.stringify(nextCustom));
       } catch {
         // ignore
       }
@@ -1955,7 +2093,7 @@ export default function App() {
       const nextSection = remainingBuckets[0]?.key || "all";
       if (effectiveSection === sec.key) {
         try {
-          window.localStorage.setItem(ACTIVE_SECTION_KEY, nextSection);
+          window.localStorage.setItem(scopedKey(ACTIVE_SECTION_KEY), nextSection);
         } catch {
           // ignore
         }
@@ -1973,7 +2111,7 @@ export default function App() {
           setMemoryTurns(matchChat.turns.length);
         } else {
           try {
-            window.localStorage.removeItem(CHAT_STORAGE_KEY);
+            window.localStorage.removeItem(scopedKey(CHAT_STORAGE_KEY));
           } catch {
             // ignore
           }
@@ -2245,14 +2383,15 @@ export default function App() {
   );
 
   useEffect(() => {
+    if (!authUser) return;
     loadLogs(effectiveSection);
-  }, [effectiveSection]);
+  }, [effectiveSection, authUser?.user_id]);
 
   useEffect(() => {
-    if (activeTab !== "schema") return;
+    if (!authUser || activeTab !== "schema") return;
     loadSchemas(explorerStructId, explorerSemiId);
     loadLogs(effectiveSection);
-  }, [activeTab, explorerStructId, explorerSemiId, effectiveSection]);
+  }, [activeTab, explorerStructId, explorerSemiId, effectiveSection, authUser?.user_id]);
 
   const vecStatus = status?.unstructured || connections?.unstructured;
   const anySourceConnected =
@@ -2342,6 +2481,116 @@ export default function App() {
               ))}
             </div>
           )}
+        </div>
+      </div>
+    );
+  }
+
+  if (!authChecked) {
+    return (
+      <div className="auth-shell">
+        <div className="auth-card" style={{ textAlign: "center" }}>
+          <h2 style={{ margin: "0 0 8px" }}>DataSentinel AI</h2>
+          <p className="card-sub" style={{ margin: 0 }}>Checking workspace session...</p>
+        </div>
+      </div>
+    );
+  }
+
+  if (!authUser) {
+    return (
+      <div className="auth-shell">
+        <div className="auth-card">
+          <div style={{ textAlign: "center" }}>
+            <h1 style={{ margin: 0, fontSize: "1.45rem" }}>DataSentinel AI</h1>
+            <p className="card-sub" style={{ marginTop: 4 }}>
+              Private multi-source analytics workspace
+            </p>
+          </div>
+
+          <div className="auth-tabs">
+            <button
+              type="button"
+              className={`subtab-btn ${authMode === "login" ? "active" : ""}`}
+              onClick={() => {
+                setAuthMode("login");
+                setAuthError("");
+              }}
+            >
+              Sign In
+            </button>
+            <button
+              type="button"
+              className={`subtab-btn ${authMode === "signup" ? "active" : ""}`}
+              onClick={() => {
+                setAuthMode("signup");
+                setAuthError("");
+              }}
+            >
+              Create Account
+            </button>
+          </div>
+
+          {authError && (
+            <div className="alert error" style={{ marginBottom: 12 }}>
+              {authError}
+            </div>
+          )}
+
+          <form className="auth-form" onSubmit={handleAuthSubmit}>
+            {authMode === "signup" && (
+              <div className="auth-field">
+                <label htmlFor="auth-name">Full Name</label>
+                <input
+                  id="auth-name"
+                  className="ask-input"
+                  value={authName}
+                  onChange={(e) => setAuthName(e.target.value)}
+                  placeholder="Alex Rivera"
+                  autoComplete="name"
+                />
+              </div>
+            )}
+            <div className="auth-field">
+              <label htmlFor="auth-email">Work Email</label>
+              <input
+                id="auth-email"
+                type="email"
+                className="ask-input"
+                value={authEmail}
+                onChange={(e) => setAuthEmail(e.target.value)}
+                placeholder="you@company.com"
+                autoComplete="email"
+                required
+              />
+            </div>
+            <div className="auth-field">
+              <label htmlFor="auth-password">Password</label>
+              <input
+                id="auth-password"
+                type="password"
+                className="ask-input"
+                value={authPassword}
+                onChange={(e) => setAuthPassword(e.target.value)}
+                placeholder={authMode === "signup" ? "Minimum 6 characters" : "Enter password"}
+                autoComplete={authMode === "signup" ? "new-password" : "current-password"}
+                required
+              />
+            </div>
+            <button type="submit" className="btn" disabled={authBusy} style={{ marginTop: 4 }}>
+              {authBusy
+                ? "Please wait..."
+                : authMode === "signup"
+                ? "Create Account & Enter Workspace"
+                : "Sign In"}
+            </button>
+          </form>
+
+          <div className="chips" style={{ justifyContent: "center", marginTop: 16 }}>
+            <span className="badge ok">Private Per-User DBs</span>
+            <span className="badge ok">Encrypted URI Vault</span>
+            <span className="badge active">Read-Only SQL/NoSQL</span>
+          </div>
         </div>
       </div>
     );
@@ -2489,7 +2738,27 @@ export default function App() {
           )}
         </div>
 
-        <div style={{ marginTop: "auto", paddingTop: 10, borderTop: "1px solid var(--border)" }}>
+        <div style={{ marginTop: "auto", paddingTop: 10, borderTop: "1px solid var(--border)", display: "flex", flexDirection: "column", gap: 8 }}>
+          <div className="user-account-card">
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+              <div style={{ minWidth: 0 }}>
+                <div style={{ fontSize: "0.82rem", fontWeight: 700, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                  {authUser.name || "Workspace User"}
+                </div>
+                <div style={{ fontSize: "0.72rem", color: "var(--muted)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                  {authUser.email}
+                </div>
+              </div>
+              <button
+                type="button"
+                className="btn-secondary"
+                style={{ fontSize: "0.72rem", padding: "4px 8px", flexShrink: 0 }}
+                onClick={handleSignOut}
+              >
+                Sign Out
+              </button>
+            </div>
+          </div>
           <button
             type="button"
             className="btn-secondary"

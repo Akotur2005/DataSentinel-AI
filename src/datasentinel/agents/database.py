@@ -1,5 +1,6 @@
 """Database Agent (prepare + run) and Security Gate node for Multi-Source workflow."""
 
+import contextvars
 import inspect
 import json
 from concurrent.futures import ThreadPoolExecutor
@@ -945,7 +946,15 @@ def parallel_execute_node(state: AgentState) -> dict[str, Any]:
     worker_count = max(1, min(6, len(tasks)))
     with ThreadPoolExecutor(max_workers=worker_count) as pool:
         futures = [
-            pool.submit(_execute_single_task, question, t, max_retries, gloss_ctx, conv_ctx)
+            pool.submit(
+                contextvars.copy_context().run,
+                _execute_single_task,
+                question,
+                t,
+                max_retries,
+                gloss_ctx,
+                conv_ctx,
+            )
             for t in tasks
         ]
         outcomes = [f.result() for f in futures]

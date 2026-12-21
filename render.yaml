@@ -14,6 +14,8 @@ services:
         value: /app/data/audit_logs.db
       - key: AUTO_SEED_DEMO
         value: "false"
+      - key: REQUIRE_AUTH
+        value: "true"
       - key: DATASENTINEL_SECRET_KEY
         generateValue: true
       - key: LLM_PROVIDER

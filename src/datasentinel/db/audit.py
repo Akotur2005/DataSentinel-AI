@@ -22,6 +22,7 @@ from typing import Any
 
 from cryptography.fernet import Fernet, InvalidToken
 
+from datasentinel.auth import get_current_user_id
 from datasentinel.config import get_settings
 
 _ENC_PREFIX = "enc:v1:"
@@ -95,6 +96,17 @@ def _connect() -> Generator[sqlite3.Connection, None, None]:
     try:
         conn.execute(
             """
+            CREATE TABLE IF NOT EXISTS users (
+                user_id TEXT PRIMARY KEY,
+                email TEXT UNIQUE NOT NULL,
+                name TEXT NOT NULL,
+                password_hash TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            """
             CREATE TABLE IF NOT EXISTS query_logs (
                 log_id INTEGER PRIMARY KEY AUTOINCREMENT,
                 created_at TEXT NOT NULL,
@@ -105,7 +117,8 @@ def _connect() -> Generator[sqlite3.Connection, None, None]:
                 blocked_reason TEXT,
                 row_count INTEGER,
                 execution_ms REAL,
-                department TEXT NOT NULL DEFAULT ''
+                department TEXT NOT NULL DEFAULT '',
+                user_id TEXT NOT NULL DEFAULT ''
             )
             """
         )
@@ -123,10 +136,14 @@ def _connect() -> Generator[sqlite3.Connection, None, None]:
                         "UPDATE query_logs SET department = ? WHERE log_id = ?",
                         (m.group(1).strip().lower(), r[0]),
                     )
+        if "user_id" not in cols:
+            conn.execute("ALTER TABLE query_logs ADD COLUMN user_id TEXT NOT NULL DEFAULT ''")
+
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS saved_sources (
-                id TEXT PRIMARY KEY,
+                id TEXT NOT NULL,
+                user_id TEXT NOT NULL DEFAULT '',
                 source_type TEXT NOT NULL,
                 name TEXT NOT NULL,
                 uri TEXT NOT NULL,
@@ -134,10 +151,41 @@ def _connect() -> Generator[sqlite3.Connection, None, None]:
                 ro_uri TEXT NOT NULL DEFAULT '',
                 table_name TEXT NOT NULL DEFAULT 'datasentinel_embeddings',
                 included INTEGER NOT NULL DEFAULT 1,
-                sort_order INTEGER NOT NULL DEFAULT 0
+                sort_order INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (id, user_id)
             )
             """
         )
+        src_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(saved_sources)").fetchall()}
+        if "user_id" not in src_cols:
+            conn.execute("ALTER TABLE saved_sources RENAME TO _saved_sources_legacy")
+            conn.execute(
+                """
+                CREATE TABLE saved_sources (
+                    id TEXT NOT NULL,
+                    user_id TEXT NOT NULL DEFAULT '',
+                    source_type TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    uri TEXT NOT NULL,
+                    department TEXT NOT NULL DEFAULT '',
+                    ro_uri TEXT NOT NULL DEFAULT '',
+                    table_name TEXT NOT NULL DEFAULT 'datasentinel_embeddings',
+                    included INTEGER NOT NULL DEFAULT 1,
+                    sort_order INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (id, user_id)
+                )
+                """
+            )
+            conn.execute(
+                """
+                INSERT INTO saved_sources (
+                    id, user_id, source_type, name, uri, department, ro_uri, table_name, included, sort_order
+                )
+                SELECT id, '', source_type, name, uri, department, ro_uri, table_name, included, sort_order
+                FROM _saved_sources_legacy
+                """
+            )
+            conn.execute("DROP TABLE _saved_sources_legacy")
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS eval_runs (
@@ -165,10 +213,14 @@ def _connect() -> Generator[sqlite3.Connection, None, None]:
                 term TEXT NOT NULL,
                 definition TEXT NOT NULL,
                 department TEXT NOT NULL DEFAULT '',
-                created_at TEXT NOT NULL
+                created_at TEXT NOT NULL,
+                user_id TEXT NOT NULL DEFAULT ''
             )
             """
         )
+        gl_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(business_glossary)").fetchall()}
+        if "user_id" not in gl_cols:
+            conn.execute("ALTER TABLE business_glossary ADD COLUMN user_id TEXT NOT NULL DEFAULT ''")
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS shared_reports (
@@ -176,10 +228,14 @@ def _connect() -> Generator[sqlite3.Connection, None, None]:
                 created_at TEXT NOT NULL,
                 question TEXT NOT NULL,
                 status TEXT NOT NULL,
-                payload_json TEXT NOT NULL
+                payload_json TEXT NOT NULL,
+                user_id TEXT NOT NULL DEFAULT ''
             )
             """
         )
+        sr_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(shared_reports)").fetchall()}
+        if "user_id" not in sr_cols:
+            conn.execute("ALTER TABLE shared_reports ADD COLUMN user_id TEXT NOT NULL DEFAULT ''")
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS semantic_query_cache (
@@ -191,25 +247,90 @@ def _connect() -> Generator[sqlite3.Connection, None, None]:
                 target_hint TEXT NOT NULL,
                 templates_json TEXT NOT NULL,
                 created_at TEXT NOT NULL,
-                hit_count INTEGER NOT NULL DEFAULT 0
+                hit_count INTEGER NOT NULL DEFAULT 0,
+                user_id TEXT NOT NULL DEFAULT ''
             )
             """
         )
+        sc_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(semantic_query_cache)").fetchall()}
+        if "user_id" not in sc_cols:
+            conn.execute("ALTER TABLE semantic_query_cache ADD COLUMN user_id TEXT NOT NULL DEFAULT ''")
         conn.commit()
         yield conn
     finally:
         conn.close()
 
 
-def load_saved_sources() -> list[dict[str, Any]]:
-    """Load persisted external database configurations from local SQLite, decrypting URIs."""
+def create_user(email: str, name: str, password_hash: str) -> dict[str, Any]:
+    """Create a new user account in local SQLite."""
+    clean_email = (email or "").strip().lower()
+    clean_name = (name or "").strip() or clean_email.split("@")[0]
+    if not clean_email or "@" not in clean_email:
+        raise ValueError("Please enter a valid email address.")
+    user_id = f"usr-{secrets.token_hex(6)}"
+    created_at = datetime.now(timezone.utc).isoformat()
+    with _AUDIT_LOCK:
+        with _connect() as conn:
+            existing = conn.execute(
+                "SELECT user_id FROM users WHERE LOWER(email) = LOWER(?)",
+                (clean_email,),
+            ).fetchone()
+            if existing:
+                raise ValueError("An account with this email already exists.")
+            conn.execute(
+                """
+                INSERT INTO users (user_id, email, name, password_hash, created_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (user_id, clean_email, clean_name, password_hash, created_at),
+            )
+            conn.commit()
+    return {
+        "user_id": user_id,
+        "email": clean_email,
+        "name": clean_name,
+        "created_at": created_at,
+    }
+
+
+def get_user_by_email(email: str) -> dict[str, Any] | None:
+    """Lookup user record (including password_hash) by email."""
+    clean_email = (email or "").strip().lower()
+    if not clean_email:
+        return None
+    with _connect() as conn:
+        row = conn.execute(
+            "SELECT user_id, email, name, password_hash, created_at FROM users WHERE LOWER(email) = LOWER(?)",
+            (clean_email,),
+        ).fetchone()
+    return dict(row) if row else None
+
+
+def get_user_by_id(user_id: str) -> dict[str, Any] | None:
+    """Lookup public user metadata by user_id."""
+    clean_id = (user_id or "").strip()
+    if not clean_id:
+        return None
+    with _connect() as conn:
+        row = conn.execute(
+            "SELECT user_id, email, name, created_at FROM users WHERE user_id = ?",
+            (clean_id,),
+        ).fetchone()
+    return dict(row) if row else None
+
+
+def load_saved_sources(user_id: str | None = None) -> list[dict[str, Any]]:
+    """Load persisted external database configurations for the active user, decrypting URIs."""
+    uid = get_current_user_id() if user_id is None else user_id
     with _connect() as conn:
         rows = conn.execute(
             """
             SELECT id, source_type, name, uri, department, ro_uri, table_name, included
             FROM saved_sources
+            WHERE user_id = ?
             ORDER BY sort_order ASC, rowid ASC
-            """
+            """,
+            (uid,),
         ).fetchall()
     out: list[dict[str, Any]] = []
     for row in rows:
@@ -220,21 +341,23 @@ def load_saved_sources() -> list[dict[str, Any]]:
     return out
 
 
-def replace_saved_sources(sources: list[dict[str, Any]]) -> None:
-    """Atomically persist all registered external data sources with encrypted URIs."""
+def replace_saved_sources(sources: list[dict[str, Any]], user_id: str | None = None) -> None:
+    """Atomically persist all registered external data sources for the active user."""
+    uid = get_current_user_id() if user_id is None else user_id
     with _AUDIT_LOCK:
         with _connect() as conn:
-            conn.execute("DELETE FROM saved_sources")
+            conn.execute("DELETE FROM saved_sources WHERE user_id = ?", (uid,))
             conn.executemany(
                 """
                 INSERT INTO saved_sources (
-                    id, source_type, name, uri, department, ro_uri, table_name, included, sort_order
+                    id, user_id, source_type, name, uri, department, ro_uri, table_name, included, sort_order
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 [
                     (
                         s["id"],
+                        uid,
                         s["source_type"],
                         s["name"],
                         encrypt_uri(str(s["uri"])),
@@ -258,13 +381,18 @@ def _infer_department(source_name: str, explicit_dept: str = "") -> str:
     return m.group(1).strip().lower() if m else ""
 
 
-def _build_dept_filter(department: str) -> tuple[str, tuple[Any, ...]]:
+def _build_dept_filter(department: str, user_id: str | None = None) -> tuple[str, tuple[Any, ...]]:
+    uid = get_current_user_id() if user_id is None else user_id
+    clauses = ["user_id = ?"]
+    params: list[Any] = [uid]
     clean = (department or "").strip().lower()
-    if not clean or clean == "all":
-        return "", ()
-    if clean == "general":
-        return "WHERE TRIM(department) = '' OR LOWER(department) = 'general'", ()
-    return "WHERE LOWER(department) = ?", (clean,)
+    if clean and clean != "all":
+        if clean == "general":
+            clauses.append("(TRIM(department) = '' OR LOWER(department) = 'general')")
+        else:
+            clauses.append("LOWER(department) = ?")
+            params.append(clean)
+    return f"WHERE {' AND '.join(clauses)}", tuple(params)
 
 
 def log_query_event(
@@ -282,15 +410,16 @@ def log_query_event(
     safe_query = _scrub_credentials(query_text)
     safe_reason = _scrub_credentials(blocked_reason) if blocked_reason else None
     dept_tag = _infer_department(source_name, department)
+    uid = get_current_user_id()
     with _AUDIT_LOCK:
         with _connect() as conn:
             conn.execute(
                 """
                 INSERT INTO query_logs (
                     created_at, source_type, source_name, query_text,
-                    status, blocked_reason, row_count, execution_ms, department
+                    status, blocked_reason, row_count, execution_ms, department, user_id
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     created_at,
@@ -302,6 +431,7 @@ def log_query_event(
                     row_count,
                     execution_ms,
                     dept_tag,
+                    uid,
                 ),
             )
             conn.commit()
@@ -464,31 +594,32 @@ def add_glossary_term(term: str, definition: str, department: str = "") -> dict[
     if not clean_term or not clean_def:
         raise ValueError("Both term and definition are required.")
     created_at = datetime.now(timezone.utc).isoformat()
+    uid = get_current_user_id()
     with _AUDIT_LOCK:
         with _connect() as conn:
             existing = conn.execute(
                 """
                 SELECT term_id FROM business_glossary
-                WHERE LOWER(term) = LOWER(?) AND LOWER(department) = LOWER(?)
+                WHERE LOWER(term) = LOWER(?) AND LOWER(department) = LOWER(?) AND user_id = ?
                 """,
-                (clean_term, clean_dept),
+                (clean_term, clean_dept, uid),
             ).fetchone()
             if existing:
                 conn.execute(
-                    "UPDATE business_glossary SET term = ?, definition = ?, created_at = ? WHERE term_id = ?",
-                    (clean_term, clean_def, created_at, existing["term_id"]),
+                    "UPDATE business_glossary SET term = ?, definition = ?, created_at = ? WHERE term_id = ? AND user_id = ?",
+                    (clean_term, clean_def, created_at, existing["term_id"], uid),
                 )
                 tid = int(existing["term_id"])
             else:
                 cur = conn.execute(
                     """
-                    INSERT INTO business_glossary (term, definition, department, created_at)
-                    VALUES (?, ?, ?, ?)
+                    INSERT INTO business_glossary (term, definition, department, created_at, user_id)
+                    VALUES (?, ?, ?, ?, ?)
                     """,
-                    (clean_term, clean_def, clean_dept, created_at),
+                    (clean_term, clean_def, clean_dept, created_at, uid),
                 )
                 tid = int(cur.lastrowid or 0)
-            conn.execute("DELETE FROM semantic_query_cache")
+            conn.execute("DELETE FROM semantic_query_cache WHERE user_id = ?", (uid,))
             conn.commit()
     return {
         "term_id": tid,
@@ -500,25 +631,32 @@ def add_glossary_term(term: str, definition: str, department: str = "") -> dict[
 
 
 def list_glossary_terms() -> list[dict[str, Any]]:
-    """Return all saved business glossary rules newest-first."""
+    """Return all saved business glossary rules for the active user newest-first."""
+    uid = get_current_user_id()
     with _connect() as conn:
         rows = conn.execute(
             """
             SELECT term_id, term, definition, department, created_at
             FROM business_glossary
+            WHERE user_id = ?
             ORDER BY term_id DESC
-            """
+            """,
+            (uid,),
         ).fetchall()
     return [dict(r) for r in rows]
 
 
 def delete_glossary_term(term_id: int) -> bool:
-    """Remove a glossary term by ID and invalidate semantic cache."""
+    """Remove a glossary term by ID for the active user and invalidate semantic cache."""
+    uid = get_current_user_id()
     with _AUDIT_LOCK:
         with _connect() as conn:
-            cur = conn.execute("DELETE FROM business_glossary WHERE term_id = ?", (term_id,))
+            cur = conn.execute(
+                "DELETE FROM business_glossary WHERE term_id = ? AND user_id = ?",
+                (term_id, uid),
+            )
             if cur.rowcount > 0:
-                conn.execute("DELETE FROM semantic_query_cache")
+                conn.execute("DELETE FROM semantic_query_cache WHERE user_id = ?", (uid,))
             conn.commit()
             return cur.rowcount > 0
 
@@ -547,14 +685,15 @@ def save_shared_report(question: str, payload: dict[str, Any]) -> dict[str, Any]
     report_id = secrets.token_hex(4)
     created_at = datetime.now(timezone.utc).isoformat()
     safe_json = _scrub_credentials(json.dumps(payload, default=str))
+    uid = get_current_user_id()
     with _AUDIT_LOCK:
         with _connect() as conn:
             conn.execute(
                 """
-                INSERT INTO shared_reports (report_id, created_at, question, status, payload_json)
-                VALUES (?, ?, ?, ?, ?)
+                INSERT INTO shared_reports (report_id, created_at, question, status, payload_json, user_id)
+                VALUES (?, ?, ?, ?, ?, ?)
                 """,
-                (report_id, created_at, question, str(payload.get("status", "executed")), safe_json),
+                (report_id, created_at, question, str(payload.get("status", "executed")), safe_json, uid),
             )
             conn.commit()
     return {
@@ -586,17 +725,19 @@ def get_shared_report(report_id: str) -> dict[str, Any] | None:
 
 
 def list_shared_reports(limit: int = 15) -> list[dict[str, Any]]:
-    """List recent shared report metadata."""
+    """List recent shared report metadata for the active user."""
     safe_limit = max(1, min(limit, 50))
+    uid = get_current_user_id()
     with _connect() as conn:
         rows = conn.execute(
             """
             SELECT report_id, created_at, question, status
             FROM shared_reports
+            WHERE user_id = ?
             ORDER BY rowid DESC
             LIMIT ?
             """,
-            (safe_limit,),
+            (uid, safe_limit),
         ).fetchall()
     return [dict(r) for r in rows]
 
@@ -615,10 +756,11 @@ def _cosine_sim(a: list[float], b: list[float]) -> float:
 
 
 def invalidate_semantic_cache() -> None:
-    """Clear cached query templates when schemas or sources change."""
+    """Clear cached query templates for the active user when schemas or sources change."""
+    uid = get_current_user_id()
     with _AUDIT_LOCK:
         with _connect() as conn:
-            conn.execute("DELETE FROM semantic_query_cache")
+            conn.execute("DELETE FROM semantic_query_cache WHERE user_id = ?", (uid,))
             conn.commit()
 
 
@@ -634,21 +776,22 @@ def save_semantic_cache_entry(
     if not embedding or not templates:
         return
     created_at = datetime.now(timezone.utc).isoformat()
+    uid = get_current_user_id()
     with _AUDIT_LOCK:
         with _connect() as conn:
             conn.execute(
                 """
                 DELETE FROM semantic_query_cache
-                WHERE LOWER(question) = LOWER(?) AND schema_fingerprint = ? AND target_hint = ?
+                WHERE LOWER(question) = LOWER(?) AND schema_fingerprint = ? AND target_hint = ? AND user_id = ?
                 """,
-                (question.strip(), schema_fingerprint, target_hint),
+                (question.strip(), schema_fingerprint, target_hint, uid),
             )
             conn.execute(
                 """
                 INSERT INTO semantic_query_cache (
-                    question, schema_fingerprint, embedding_json, route, target_hint, templates_json, created_at
+                    question, schema_fingerprint, embedding_json, route, target_hint, templates_json, created_at, user_id
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     question.strip(),
@@ -658,6 +801,7 @@ def save_semantic_cache_entry(
                     target_hint,
                     json.dumps(templates),
                     created_at,
+                    uid,
                 ),
             )
             conn.commit()
@@ -669,19 +813,20 @@ def find_semantic_cache_match(
     target_hint: str,
     threshold: float = 0.90,
 ) -> dict[str, Any] | None:
-    """Find best semantically matching cached query template for the active schema."""
+    """Find best semantically matching cached query template for the active user & schema."""
     if not question_embedding:
         return None
+    uid = get_current_user_id()
     with _connect() as conn:
         rows = conn.execute(
             """
             SELECT cache_id, question, embedding_json, route, templates_json, hit_count
             FROM semantic_query_cache
-            WHERE schema_fingerprint = ? AND target_hint = ?
+            WHERE schema_fingerprint = ? AND target_hint = ? AND user_id = ?
             ORDER BY cache_id DESC
             LIMIT 100
             """,
-            (schema_fingerprint, target_hint),
+            (schema_fingerprint, target_hint, uid),
         ).fetchall()
 
     best: dict[str, Any] | None = None

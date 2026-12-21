@@ -54,6 +54,7 @@ class Settings(BaseSettings):
     audit_db_path: str = "data/audit_logs.db"
     cors_origins: str = ""
     auto_seed_demo: bool = False
+    require_auth: bool = False
 
     # Optional pre-configured external data sources (blank = connect via UI/API)
     structured_name: str = ""

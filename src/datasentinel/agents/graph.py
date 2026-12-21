@@ -28,6 +28,7 @@ from datasentinel.agents.supervisor import (
 )
 from datasentinel.agents.trust import verify_answer_evidence
 from datasentinel.agents.visualization import visualization_node
+from datasentinel.auth import get_current_user_id
 from datasentinel.db.audit import (
     find_semantic_cache_match,
     format_glossary_context,
@@ -174,7 +175,8 @@ def _compute_schema_fingerprint(manager: Any, department: str = "") -> str:
     included = [s for s in manager.list_sources(included_only=True) if matches_section(s.department, department)]
     terms = list_glossary_terms()
     clean_dept = (department or "").strip().lower()
-    sig_parts = [f"section:{clean_dept}"]
+    uid = get_current_user_id()
+    sig_parts = [f"user:{uid}", f"section:{clean_dept}"]
     sig_parts.extend(f"{s.id}:{s.source_type}:{s.name}:{s.department}" for s in included)
     sig_parts.extend(f"g:{t['term_id']}:{t['term']}:{t['definition']}" for t in terms)
     return hashlib.sha256("|".join(sig_parts).encode("utf-8")).hexdigest()[:16]
@@ -481,12 +483,21 @@ def _try_semantic_cache_hit(
     }
 
 
+def _scoped_session_id(session_id: str) -> str:
+    sid = (session_id or "").strip()
+    if not sid:
+        return ""
+    uid = get_current_user_id()
+    return f"{uid}:{sid}" if uid else sid
+
+
 def _record_turn_memory(session_id: str, question: str, final_state: dict[str, Any]) -> int:
-    if not session_id:
+    scoped_sid = _scoped_session_id(session_id)
+    if not scoped_sid:
         return 0
     db_results = final_state.get("db_results", {})
     if not db_results:
-        return len(get_session_memory().get_history(session_id))
+        return len(get_session_memory().get_history(scoped_sid))
     source_ids = [str(v.get("source_id") or k) for k, v in db_results.items()]
     source_labels = [str(v.get("display_name") or v.get("source_name") or k) for k, v in db_results.items()]
     sql_by_source = {
@@ -500,7 +511,7 @@ def _record_turn_memory(session_id: str, question: str, final_state: dict[str, A
         if v.get("query_spec") and v.get("source_type") == "semi_structured"
     }
     return get_session_memory().append_turn(
-        session_id,
+        scoped_sid,
         {
             "question": question,
             "source_ids": source_ids,
@@ -523,7 +534,8 @@ def run_multi_agent_workflow(
     """Execute the 6-agent LangGraph workflow and format a unified multi-source API response."""
     manager = get_connection_manager()
     llm_info = get_llm_manager().describe()
-    history = get_session_memory().get_history(session_id) if session_id else []
+    scoped_sid = _scoped_session_id(session_id)
+    history = get_session_memory().get_history(scoped_sid) if scoped_sid else []
     schema_fp = _compute_schema_fingerprint(manager, department=department)
 
     is_probe = bool(

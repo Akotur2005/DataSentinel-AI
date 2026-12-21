@@ -1,14 +1,47 @@
 const API_BASE = import.meta.env.VITE_API_BASE_URL || "";
+const AUTH_TOKEN_KEY = "datasentinel_auth_token_v1";
+
+export function getAuthToken() {
+  try {
+    return window.localStorage.getItem(AUTH_TOKEN_KEY) || "";
+  } catch {
+    return "";
+  }
+}
+
+export function setAuthToken(token) {
+  try {
+    if (token) {
+      window.localStorage.setItem(AUTH_TOKEN_KEY, token);
+    } else {
+      window.localStorage.removeItem(AUTH_TOKEN_KEY);
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function clearAuthToken() {
+  setAuthToken("");
+}
 
 async function request(path, options = {}) {
+  const token = getAuthToken();
+  const isAuthPublic = path.startsWith("/api/v1/auth/login") || path.startsWith("/api/v1/auth/signup");
+  const authHeaders = token && !isAuthPublic ? { Authorization: `Bearer ${token}` } : {};
   const res = await fetch(`${API_BASE}${path}`, {
     headers: {
       "Content-Type": "application/json",
+      ...authHeaders,
       ...(options.headers || {}),
     },
     ...options,
   });
   const data = await res.json().catch(() => ({}));
+  if (res.status === 401 && !isAuthPublic) {
+    clearAuthToken();
+    window.dispatchEvent(new CustomEvent("datasentinel:unauthorized"));
+  }
   if (!res.ok) {
     throw new Error(data.detail || `Request failed (${res.status})`);
   }
@@ -16,6 +49,17 @@ async function request(path, options = {}) {
 }
 
 export const api = {
+  signup: (name, email, password) =>
+    request("/api/v1/auth/signup", {
+      method: "POST",
+      body: JSON.stringify({ name, email, password }),
+    }),
+  login: (email, password) =>
+    request("/api/v1/auth/login", {
+      method: "POST",
+      body: JSON.stringify({ email, password }),
+    }),
+  me: () => request("/api/v1/auth/me"),
   getStatus: () => request("/api/v1/status"),
   getConnections: () => request("/api/v1/connections"),
   testConnection: (source_type, uri, table_name = "datasentinel_embeddings") =>

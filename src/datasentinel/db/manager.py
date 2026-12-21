@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from threading import Lock
 from typing import Any
 
+from datasentinel.auth import get_current_user_id
 from datasentinel.config import get_settings
 from datasentinel.db.audit import (
     invalidate_semantic_cache,
@@ -71,8 +72,9 @@ class SourceConfig:
 class ConnectionManager:
     """Thread-safe multi-source registry for Structured, Semi-Structured, and Vector DBs."""
 
-    def __init__(self, persist: bool = True) -> None:
+    def __init__(self, persist: bool = True, user_id: str = "") -> None:
         settings = get_settings()
+        self._user_id = (user_id or "").strip()
         self._lock = Lock()
         self._schema_lock = Lock()
         self._schema_cache: dict[tuple[str, str, str], tuple[float, dict[str, Any]]] = {}
@@ -81,12 +83,18 @@ class ConnectionManager:
         self._seq = 0
         self._sources: list[SourceConfig] = []
         self._state = ActiveConnections(
-            structured_name=settings.structured_name.strip() or "External Structured Source",
-            structured_uri=settings.structured_uri.strip(),
-            semi_structured_name=(
-                settings.semi_structured_name.strip() or "External Semi-Structured Source"
+            structured_name=(
+                "External Structured Source"
+                if self._user_id
+                else (settings.structured_name.strip() or "External Structured Source")
             ),
-            semi_structured_uri=settings.semi_structured_uri.strip(),
+            structured_uri="" if self._user_id else settings.structured_uri.strip(),
+            semi_structured_name=(
+                "External Semi-Structured Source"
+                if self._user_id
+                else (settings.semi_structured_name.strip() or "External Semi-Structured Source")
+            ),
+            semi_structured_uri="" if self._user_id else settings.semi_structured_uri.strip(),
             vector_name="",
             vector_write_uri="",
             vector_ro_uri="",
@@ -94,7 +102,7 @@ class ConnectionManager:
         )
         if self._persist:
             try:
-                for row in load_saved_sources():
+                for row in load_saved_sources(user_id=self._user_id):
                     src = SourceConfig(
                         id=str(row["id"]),
                         source_type=str(row["source_type"]),
@@ -166,7 +174,8 @@ class ConnectionManager:
                     "included": s.included,
                 }
                 for s in self._sources
-            ]
+            ],
+            user_id=self._user_id,
         )
 
     def invalidate_schema_cache(self, source_type: str | None = None) -> None:
@@ -200,6 +209,9 @@ class ConnectionManager:
             self._persist_locked()
         self.invalidate_schema_cache()
         clear_engine_cache()
+        if not self._user_id:
+            with _MANAGERS_LOCK:
+                _USER_MANAGERS.clear()
 
     def _sync_legacy_state_locked(self) -> None:
         """Keep legacy single-slot ActiveConnections synced to primary/included sources."""
@@ -843,8 +855,18 @@ class ConnectionManager:
 
 
 _MANAGER = ConnectionManager()
+_MANAGERS_LOCK = Lock()
+_USER_MANAGERS: dict[str, ConnectionManager] = {}
 
 
 def get_connection_manager() -> ConnectionManager:
-    """Return the singleton ConnectionManager instance."""
-    return _MANAGER
+    """Return the ConnectionManager scoped to the active authenticated user."""
+    uid = get_current_user_id()
+    if not uid:
+        return _MANAGER
+    with _MANAGERS_LOCK:
+        mgr = _USER_MANAGERS.get(uid)
+        if mgr is None:
+            mgr = ConnectionManager(persist=True, user_id=uid)
+            _USER_MANAGERS[uid] = mgr
+        return mgr

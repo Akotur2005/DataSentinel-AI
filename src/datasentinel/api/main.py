@@ -5,21 +5,34 @@ import os
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 from datasentinel import __version__
-from datasentinel.agents.graph import run_multi_agent_workflow
+from datasentinel.agents.graph import _scoped_session_id, run_multi_agent_workflow
 from datasentinel.agents.memory import get_session_memory
+from datasentinel.auth import (
+    create_access_token,
+    get_current_user_id,
+    hash_password,
+    reset_current_user_id,
+    set_current_user_id,
+    verify_access_token,
+    verify_password,
+)
 from datasentinel.config import get_settings
 from datasentinel.db.audit import (
     add_glossary_term,
+    create_user,
     delete_glossary_term,
     get_audit_metrics,
     get_eval_history,
     get_recent_query_logs,
     get_shared_report,
+    get_user_by_email,
+    get_user_by_id,
     list_glossary_terms,
     list_shared_reports,
     save_shared_report,
@@ -117,6 +130,55 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+@app.middleware("http")
+async def _auth_user_context_middleware(request: Request, call_next):
+    """Bind authenticated user_id via ContextVar for strict per-user workspace isolation."""
+    path = request.url.path
+    if request.method == "OPTIONS":
+        return await call_next(request)
+
+    is_public = (
+        path == "/health"
+        or path.startswith("/api/v1/auth/")
+        or (request.method == "GET" and path.startswith("/api/v1/reports/") and path != "/api/v1/reports")
+    )
+
+    auth_header = request.headers.get("authorization", "").strip()
+    token_str = ""
+    if auth_header.lower().startswith("bearer "):
+        token_str = auth_header[7:].strip()
+
+    user_id = ""
+    if token_str:
+        claims = verify_access_token(token_str)
+        if not claims:
+            return JSONResponse(status_code=401, content={"detail": "Invalid or expired session token."})
+        user_id = claims["user_id"]
+    elif not is_public and path.startswith("/api/v1/") and get_settings().require_auth:
+        return JSONResponse(status_code=401, content={"detail": "Authentication required."})
+
+    ctx_tok = set_current_user_id(user_id)
+    try:
+        return await call_next(request)
+    finally:
+        reset_current_user_id(ctx_tok)
+
+
+class SignUpPayload(BaseModel):
+    """Account registration payload."""
+
+    name: str = Field(default="", max_length=120)
+    email: str = Field(..., min_length=3, max_length=200)
+    password: str = Field(..., min_length=6, max_length=200)
+
+
+class LoginPayload(BaseModel):
+    """Account sign-in payload."""
+
+    email: str = Field(..., min_length=3, max_length=200)
+    password: str = Field(..., min_length=1, max_length=200)
 
 
 class ConnectionPayload(BaseModel):
@@ -267,6 +329,48 @@ def health() -> dict:
         "semi_structured": manager.semi_structured_summary(),
         "unstructured": manager.vector_summary(),
     }
+
+
+@app.post("/api/v1/auth/signup")
+def auth_signup(payload: SignUpPayload) -> dict:
+    """Create a new isolated user account and return a signed bearer token."""
+    try:
+        pw_hash = hash_password(payload.password)
+        user = create_user(email=payload.email, name=payload.name, password_hash=pw_hash)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    token = create_access_token(user["user_id"], user["email"], user["name"])
+    return {"token": token, "user": user}
+
+
+@app.post("/api/v1/auth/login")
+def auth_login(payload: LoginPayload) -> dict:
+    """Sign in with email & password and return a signed bearer token."""
+    user_row = get_user_by_email(payload.email)
+    if not user_row or not verify_password(payload.password, str(user_row.get("password_hash") or "")):
+        raise HTTPException(status_code=401, detail="Invalid email or password.")
+    public_user = {
+        "user_id": user_row["user_id"],
+        "email": user_row["email"],
+        "name": user_row["name"],
+        "created_at": user_row["created_at"],
+    }
+    token = create_access_token(public_user["user_id"], public_user["email"], public_user["name"])
+    return {"token": token, "user": public_user}
+
+
+@app.get("/api/v1/auth/me")
+def auth_me(request: Request) -> dict:
+    """Validate current bearer token and return the authenticated user's profile."""
+    auth_header = request.headers.get("authorization", "").strip()
+    token_str = auth_header[7:].strip() if auth_header.lower().startswith("bearer ") else ""
+    claims = verify_access_token(token_str) if token_str else None
+    if not claims:
+        raise HTTPException(status_code=401, detail="Not authenticated.")
+    user = get_user_by_id(claims["user_id"])
+    if not user:
+        raise HTTPException(status_code=401, detail="User account no longer exists.")
+    return {"authenticated": True, "user": user}
 
 
 @app.get("/api/v1/status")
@@ -581,14 +685,14 @@ def remove_glossary_term(term_id: int) -> dict:
 @app.get("/api/v1/sessions/{session_id}")
 def read_session_memory(session_id: str) -> dict:
     """Inspect stored conversational follow-up history for a session_id."""
-    turns = get_session_memory().get_history(session_id, limit=6)
+    turns = get_session_memory().get_history(_scoped_session_id(session_id), limit=6)
     return {"session_id": session_id, "count": len(turns), "turns": turns}
 
 
 @app.delete("/api/v1/sessions/{session_id}")
 def reset_session_memory(session_id: str) -> dict:
     """Clear conversational follow-up memory for a session_id."""
-    cleared = get_session_memory().clear_session(session_id)
+    cleared = get_session_memory().clear_session(_scoped_session_id(session_id))
     return {"session_id": session_id, "cleared": cleared}
 
 
