@@ -75,7 +75,7 @@ def _auto_seed_demo_if_empty() -> None:
         vec_uri = os.environ.get("SEED_VECTOR_URI", "").strip()
         if vec_uri:
             mod.seed_vector_table(explicit_uri=vec_uri)
-            manager.set_vector_store(
+            manager.set_vector(
                 "Enterprise Incident Vector",
                 write_uri=vec_uri,
                 table_name="enterprise_incidents_embeddings",
