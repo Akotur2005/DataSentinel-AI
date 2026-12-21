@@ -55,15 +55,6 @@ class Settings(BaseSettings):
     cors_origins: str = ""
     auto_seed_demo: bool = False
     require_auth: bool = False
-    require_email_otp: bool = False
-    smtp_host: str = "smtp.gmail.com"
-    smtp_port: int = 587
-    smtp_user: str = ""
-    smtp_app_password: str = ""
-    smtp_from_email: str = ""
-    email_webhook_url: str = ""
-    email_webhook_secret: str = ""
-    brevo_api_key: str = ""
 
     # Optional pre-configured external data sources (blank = connect via UI/API)
     structured_name: str = ""

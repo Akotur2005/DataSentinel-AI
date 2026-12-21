@@ -22,13 +22,6 @@ def _isolate_test_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("GEMINI_API_KEY", "")
     monkeypatch.setenv("GROQ_API_KEY", "")
     monkeypatch.setenv("REQUIRE_AUTH", "false")
-    monkeypatch.setenv("REQUIRE_EMAIL_OTP", "false")
-    monkeypatch.setenv("SMTP_USER", "")
-    monkeypatch.setenv("SMTP_APP_PASSWORD", "")
-    monkeypatch.setenv("SMTP_FROM_EMAIL", "")
-    monkeypatch.setenv("EMAIL_WEBHOOK_URL", "")
-    monkeypatch.setenv("EMAIL_WEBHOOK_SECRET", "")
-    monkeypatch.setenv("BREVO_API_KEY", "")
     get_settings.cache_clear()
 
     # Reset singleton managers to clean defaults for every test

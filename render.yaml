@@ -16,18 +16,6 @@ services:
         value: "false"
       - key: REQUIRE_AUTH
         value: "true"
-      - key: REQUIRE_EMAIL_OTP
-        value: "false"
-      - key: SMTP_USER
-        value: aryankotur69@gmail.com
-      - key: SMTP_FROM_EMAIL
-        value: aryankotur69@gmail.com
-      - key: EMAIL_WEBHOOK_URL
-        sync: false
-      - key: EMAIL_WEBHOOK_SECRET
-        sync: false
-      - key: BREVO_API_KEY
-        sync: false
       - key: DATASENTINEL_SECRET_KEY
         generateValue: true
       - key: LLM_PROVIDER

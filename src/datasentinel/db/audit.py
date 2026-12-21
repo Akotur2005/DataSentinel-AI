@@ -13,7 +13,6 @@ import os
 import re
 import secrets
 import sqlite3
-import time
 from collections.abc import Generator
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -256,20 +255,6 @@ def _connect() -> Generator[sqlite3.Connection, None, None]:
         sc_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(semantic_query_cache)").fetchall()}
         if "user_id" not in sc_cols:
             conn.execute("ALTER TABLE semantic_query_cache ADD COLUMN user_id TEXT NOT NULL DEFAULT ''")
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS email_otps (
-                otp_id INTEGER PRIMARY KEY AUTOINCREMENT,
-                email TEXT NOT NULL,
-                purpose TEXT NOT NULL,
-                otp_hash TEXT NOT NULL,
-                expires_at INTEGER NOT NULL,
-                attempts INTEGER NOT NULL DEFAULT 0,
-                used INTEGER NOT NULL DEFAULT 0,
-                created_at TEXT NOT NULL
-            )
-            """
-        )
         conn.commit()
         yield conn
     finally:
@@ -332,78 +317,6 @@ def get_user_by_id(user_id: str) -> dict[str, Any] | None:
             (clean_id,),
         ).fetchone()
     return dict(row) if row else None
-
-
-def save_email_otp(email: str, purpose: str, otp_hash: str, ttl_seconds: int = 600) -> None:
-    """Persist a hashed 6-digit email verification code, invalidating prior unused codes."""
-    clean_email = (email or "").strip().lower()
-    clean_purpose = (purpose or "signup").strip().lower()
-    now = int(time.time())
-    created_at = datetime.now(timezone.utc).isoformat()
-    with _AUDIT_LOCK:
-        with _connect() as conn:
-            conn.execute(
-                "UPDATE email_otps SET used = 1 WHERE LOWER(email) = ? AND LOWER(purpose) = ? AND used = 0",
-                (clean_email, clean_purpose),
-            )
-            conn.execute(
-                """
-                INSERT INTO email_otps (email, purpose, otp_hash, expires_at, attempts, used, created_at)
-                VALUES (?, ?, ?, ?, 0, 0, ?)
-                """,
-                (clean_email, clean_purpose, otp_hash, now + max(60, ttl_seconds), created_at),
-            )
-            conn.commit()
-
-
-def verify_and_consume_email_otp(
-    email: str,
-    purpose: str,
-    code: str,
-    verifier_fn: Any,
-    max_attempts: int = 5,
-) -> tuple[bool, str]:
-    """Verify latest active OTP for email+purpose; mark used on match or increment attempts."""
-    clean_email = (email or "").strip().lower()
-    clean_purpose = (purpose or "signup").strip().lower()
-    clean_code = (code or "").strip()
-    if not clean_code:
-        return False, "Verification code is required."
-    now = int(time.time())
-    with _AUDIT_LOCK:
-        with _connect() as conn:
-            row = conn.execute(
-                """
-                SELECT otp_id, otp_hash, expires_at, attempts
-                FROM email_otps
-                WHERE LOWER(email) = ? AND LOWER(purpose) = ? AND used = 0
-                ORDER BY otp_id DESC
-                LIMIT 1
-                """,
-                (clean_email, clean_purpose),
-            ).fetchone()
-            if not row:
-                return False, "No active verification code found. Please request a new code."
-            if int(row["expires_at"]) < now:
-                conn.execute("UPDATE email_otps SET used = 1 WHERE otp_id = ?", (row["otp_id"],))
-                conn.commit()
-                return False, "Verification code has expired. Please request a new code."
-            if int(row["attempts"]) >= max_attempts:
-                conn.execute("UPDATE email_otps SET used = 1 WHERE otp_id = ?", (row["otp_id"],))
-                conn.commit()
-                return False, "Too many incorrect attempts. Please request a new code."
-            if not verifier_fn(clean_email, clean_purpose, clean_code, str(row["otp_hash"])):
-                new_attempts = int(row["attempts"]) + 1
-                mark_used = 1 if new_attempts >= max_attempts else 0
-                conn.execute(
-                    "UPDATE email_otps SET attempts = ?, used = ? WHERE otp_id = ?",
-                    (new_attempts, mark_used, row["otp_id"]),
-                )
-                conn.commit()
-                return False, "Invalid verification code."
-            conn.execute("UPDATE email_otps SET used = 1 WHERE otp_id = ?", (row["otp_id"],))
-            conn.commit()
-            return True, "Verified"
 
 
 def load_saved_sources(user_id: str | None = None) -> list[dict[str, Any]]:
