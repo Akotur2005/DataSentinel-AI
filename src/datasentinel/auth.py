@@ -1,4 +1,4 @@
-"""Stateless HMAC token authentication, scrypt password hashing, and per-user ContextVar."""
+"""Stateless HMAC token authentication, scrypt password hashing, Gmail OTP, and per-user ContextVar."""
 
 import base64
 import hashlib
@@ -6,8 +6,10 @@ import hmac
 import json
 import os
 import secrets
+import smtplib
 import time
 from contextvars import ContextVar, Token
+from email.message import EmailMessage
 from pathlib import Path
 
 from datasentinel.config import get_settings
@@ -119,3 +121,88 @@ def verify_access_token(token: str) -> dict[str, str] | None:
         }
     except Exception:
         return None
+
+
+def is_smtp_configured() -> bool:
+    """Return True when Gmail / SMTP credentials are configured."""
+    s = get_settings()
+    return bool(s.smtp_user.strip() and s.smtp_app_password.strip())
+
+
+def is_email_otp_required() -> bool:
+    """Require email verification code on sign-up when SMTP is configured or REQUIRE_EMAIL_OTP=true."""
+    s = get_settings()
+    return bool(s.require_email_otp or is_smtp_configured())
+
+
+def mask_email(email: str) -> str:
+    """Mask email address for public UI hints (e.g. ary***@gmail.com)."""
+    cleaned = (email or "").strip()
+    if "@" not in cleaned:
+        return ""
+    local, domain = cleaned.split("@", 1)
+    prefix = local[:3] if len(local) > 3 else local[:1]
+    return f"{prefix}***@{domain}"
+
+
+def generate_otp_code() -> str:
+    """Generate a cryptographically random 6-digit verification code."""
+    return f"{100000 + secrets.randbelow(900000)}"
+
+
+def hash_otp(email: str, purpose: str, code: str) -> str:
+    """Compute HMAC-SHA256 digest of an OTP scoped to email + purpose."""
+    msg = f"{email.strip().lower()}:{purpose.strip().lower()}:{code.strip()}".encode("utf-8")
+    return hmac.new(_get_signing_secret(), msg, hashlib.sha256).hexdigest()
+
+
+def verify_otp_hash(email: str, purpose: str, code: str, expected_hash: str) -> bool:
+    """Constant-time OTP digest comparison."""
+    actual = hash_otp(email, purpose, code)
+    return hmac.compare_digest(actual, (expected_hash or "").strip())
+
+
+def send_otp_email(to_email: str, code: str, purpose: str = "signup") -> None:
+    """Send a 6-digit verification code via configured Gmail / SMTP STARTTLS server."""
+    settings = get_settings()
+    smtp_user = settings.smtp_user.strip()
+    smtp_pass = settings.smtp_app_password.strip()
+    if not smtp_user or not smtp_pass:
+        raise RuntimeError(
+            "Gmail SMTP is not configured. Set SMTP_USER and SMTP_APP_PASSWORD in environment variables."
+        )
+
+    sender = settings.smtp_from_email.strip() or smtp_user
+    action_label = "create your workspace" if purpose == "signup" else "sign in to your workspace"
+
+    msg = EmailMessage()
+    msg["Subject"] = f"DataSentinel AI verification code: {code}"
+    msg["From"] = f"DataSentinel AI <{sender}>"
+    msg["To"] = to_email.strip()
+    msg.set_content(
+        f"Your DataSentinel AI verification code is: {code}\n\n"
+        f"Enter this 6-digit code to {action_label}.\n"
+        "This code expires in 10 minutes. If you did not request it, you can ignore this email.\n"
+    )
+    msg.add_alternative(
+        f"""
+        <div style="font-family:Arial,sans-serif;max-width:480px;margin:0 auto;padding:24px;background:#0f172a;color:#e2e8f0;border-radius:12px;">
+          <h2 style="margin:0 0 8px;color:#ffffff;">DataSentinel AI</h2>
+          <p style="margin:0 0 18px;color:#94a3b8;">Use this verification code to {action_label}:</p>
+          <div style="font-size:32px;font-weight:700;letter-spacing:6px;padding:14px 20px;background:#1e293b;border:1px solid #334155;border-radius:8px;text-align:center;color:#60a5fa;">
+            {code}
+          </div>
+          <p style="margin:18px 0 0;font-size:12px;color:#94a3b8;">
+            Expires in 10 minutes. Never share this code with anyone.
+          </p>
+        </div>
+        """,
+        subtype="html",
+    )
+
+    with smtplib.SMTP(settings.smtp_host.strip() or "smtp.gmail.com", int(settings.smtp_port or 587), timeout=15) as server:
+        server.ehlo()
+        server.starttls()
+        server.ehlo()
+        server.login(smtp_user, smtp_pass)
+        server.send_message(msg)

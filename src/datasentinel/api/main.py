@@ -15,11 +15,18 @@ from datasentinel.agents.graph import _scoped_session_id, run_multi_agent_workfl
 from datasentinel.agents.memory import get_session_memory
 from datasentinel.auth import (
     create_access_token,
+    generate_otp_code,
     get_current_user_id,
+    hash_otp,
     hash_password,
+    is_email_otp_required,
+    is_smtp_configured,
+    mask_email,
     reset_current_user_id,
+    send_otp_email,
     set_current_user_id,
     verify_access_token,
+    verify_otp_hash,
     verify_password,
 )
 from datasentinel.config import get_settings
@@ -35,7 +42,9 @@ from datasentinel.db.audit import (
     get_user_by_id,
     list_glossary_terms,
     list_shared_reports,
+    save_email_otp,
     save_shared_report,
+    verify_and_consume_email_otp,
 )
 from datasentinel.db.manager import get_connection_manager
 from datasentinel.evaluation import run_full_self_evaluation
@@ -172,6 +181,7 @@ class SignUpPayload(BaseModel):
     name: str = Field(default="", max_length=120)
     email: str = Field(..., min_length=3, max_length=200)
     password: str = Field(..., min_length=6, max_length=200)
+    code: str = Field(default="", max_length=16)
 
 
 class LoginPayload(BaseModel):
@@ -179,6 +189,20 @@ class LoginPayload(BaseModel):
 
     email: str = Field(..., min_length=3, max_length=200)
     password: str = Field(..., min_length=1, max_length=200)
+
+
+class SendCodePayload(BaseModel):
+    """Request a 6-digit Gmail verification code."""
+
+    email: str = Field(..., min_length=3, max_length=200)
+    purpose: str = Field(default="signup", pattern="^(signup|login)$")
+
+
+class VerifyCodePayload(BaseModel):
+    """Sign in with a 6-digit email verification code."""
+
+    email: str = Field(..., min_length=3, max_length=200)
+    code: str = Field(..., min_length=4, max_length=16)
 
 
 class ConnectionPayload(BaseModel):
@@ -331,9 +355,81 @@ def health() -> dict:
     }
 
 
+@app.get("/api/v1/auth/config")
+def auth_config() -> dict:
+    """Report whether Gmail/SMTP verification codes are configured and required."""
+    settings = get_settings()
+    return {
+        "email_otp_enabled": is_smtp_configured(),
+        "email_otp_required": is_email_otp_required(),
+        "sender": mask_email(settings.smtp_user),
+    }
+
+
+@app.post("/api/v1/auth/send-code")
+def auth_send_code(payload: SendCodePayload) -> dict:
+    """Generate and email a 6-digit Gmail verification code for sign-up or sign-in."""
+    clean_email = payload.email.strip().lower()
+    if "@" not in clean_email:
+        raise HTTPException(status_code=400, detail="Please enter a valid email address.")
+    existing = get_user_by_email(clean_email)
+    if payload.purpose == "signup" and existing:
+        raise HTTPException(
+            status_code=400,
+            detail="An account with this email already exists. Please Sign In instead.",
+        )
+    if payload.purpose == "login" and not existing:
+        raise HTTPException(
+            status_code=404,
+            detail="No account found for this email. Please Create Account first.",
+        )
+    if not is_smtp_configured():
+        raise HTTPException(
+            status_code=503,
+            detail="Gmail SMTP is not configured on the server yet (set SMTP_USER and SMTP_APP_PASSWORD).",
+        )
+    code = generate_otp_code()
+    otp_digest = hash_otp(clean_email, payload.purpose, code)
+    save_email_otp(clean_email, payload.purpose, otp_digest, ttl_seconds=600)
+    try:
+        send_otp_email(clean_email, code, purpose=payload.purpose)
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Failed to send Gmail code: {exc}") from exc
+    return {
+        "sent": True,
+        "email": clean_email,
+        "purpose": payload.purpose,
+        "expires_in_seconds": 600,
+    }
+
+
+@app.post("/api/v1/auth/verify-code")
+def auth_verify_code(payload: VerifyCodePayload) -> dict:
+    """Verify a 6-digit Gmail login code and issue a signed bearer token."""
+    clean_email = payload.email.strip().lower()
+    user_row = get_user_by_email(clean_email)
+    if not user_row:
+        raise HTTPException(status_code=401, detail="No account found for this email.")
+    ok, msg = verify_and_consume_email_otp(clean_email, "login", payload.code, verify_otp_hash)
+    if not ok:
+        raise HTTPException(status_code=401, detail=msg)
+    public_user = {
+        "user_id": user_row["user_id"],
+        "email": user_row["email"],
+        "name": user_row["name"],
+        "created_at": user_row["created_at"],
+    }
+    token = create_access_token(public_user["user_id"], public_user["email"], public_user["name"])
+    return {"token": token, "user": public_user}
+
+
 @app.post("/api/v1/auth/signup")
 def auth_signup(payload: SignUpPayload) -> dict:
     """Create a new isolated user account and return a signed bearer token."""
+    if is_email_otp_required():
+        ok, msg = verify_and_consume_email_otp(payload.email, "signup", payload.code, verify_otp_hash)
+        if not ok:
+            raise HTTPException(status_code=400, detail=msg)
     try:
         pw_hash = hash_password(payload.password)
         user = create_user(email=payload.email, name=payload.name, password_hash=pw_hash)

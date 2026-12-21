@@ -49,10 +49,21 @@ async function request(path, options = {}) {
 }
 
 export const api = {
-  signup: (name, email, password) =>
+  authConfig: () => request("/api/v1/auth/config"),
+  sendAuthCode: (email, purpose = "signup") =>
+    request("/api/v1/auth/send-code", {
+      method: "POST",
+      body: JSON.stringify({ email, purpose }),
+    }),
+  verifyAuthCode: (email, code) =>
+    request("/api/v1/auth/verify-code", {
+      method: "POST",
+      body: JSON.stringify({ email, code }),
+    }),
+  signup: (name, email, password, code = "") =>
     request("/api/v1/auth/signup", {
       method: "POST",
-      body: JSON.stringify({ name, email, password }),
+      body: JSON.stringify({ name, email, password, code }),
     }),
   login: (email, password) =>
     request("/api/v1/auth/login", {

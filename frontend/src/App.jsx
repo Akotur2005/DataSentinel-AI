@@ -1294,6 +1294,15 @@ export default function App() {
   const [authName, setAuthName] = useState("");
   const [authEmail, setAuthEmail] = useState("");
   const [authPassword, setAuthPassword] = useState("");
+  const [authOtpCode, setAuthOtpCode] = useState("");
+  const [authOtpConfig, setAuthOtpConfig] = useState({
+    email_otp_enabled: false,
+    email_otp_required: false,
+    sender: "",
+  });
+  const [loginWithCode, setLoginWithCode] = useState(false);
+  const [authCodeSentMsg, setAuthCodeSentMsg] = useState("");
+  const [authCodeBusy, setAuthCodeBusy] = useState(false);
   const [authError, setAuthError] = useState("");
   const [authBusy, setAuthBusy] = useState(false);
 
@@ -1541,6 +1550,15 @@ export default function App() {
       setCustomSections([]);
     };
     window.addEventListener("datasentinel:unauthorized", handleUnauthorized);
+
+    api
+      .authConfig()
+      .then((cfg) => {
+        if (cfg && typeof cfg === "object") setAuthOtpConfig(cfg);
+      })
+      .catch(() => {
+        // ignore config check errors
+      });
 
     const token = getAuthToken();
     if (!token) {
@@ -1841,25 +1859,71 @@ export default function App() {
     setMemoryTurns(storedHist.length);
   };
 
+  const handleSendAuthCode = async () => {
+    setAuthError("");
+    setAuthCodeSentMsg("");
+    if (!authEmail.trim() || !authEmail.includes("@")) {
+      setAuthError("Enter a valid email address before requesting a code.");
+      return;
+    }
+    const purpose = authMode === "signup" ? "signup" : "login";
+    setAuthCodeBusy(true);
+    try {
+      const res = await api.sendAuthCode(authEmail.trim(), purpose);
+      setAuthCodeSentMsg(
+        `6-digit code sent to ${res.email}${authOtpConfig.sender ? ` from ${authOtpConfig.sender}` : ""}. Check your inbox (expires in 10 min).`
+      );
+    } catch (err) {
+      setAuthError(err.message || "Could not send verification code.");
+    } finally {
+      setAuthCodeBusy(false);
+    }
+  };
+
   const handleAuthSubmit = async (e) => {
     e.preventDefault();
     setAuthError("");
-    if (!authEmail.trim() || !authPassword) {
-      setAuthError("Please enter your email and password.");
+    const useCodeSignIn = authMode === "login" && loginWithCode;
+    const requireSignupCode = authMode === "signup" && (authOtpConfig.email_otp_required || authOtpConfig.email_otp_enabled);
+
+    if (!authEmail.trim()) {
+      setAuthError("Please enter your email.");
       return;
     }
-    if (authMode === "signup" && authPassword.length < 6) {
-      setAuthError("Password must be at least 6 characters.");
-      return;
+    if (useCodeSignIn) {
+      if (!authOtpCode.trim()) {
+        setAuthError("Enter the 6-digit verification code sent to your email.");
+        return;
+      }
+    } else {
+      if (!authPassword) {
+        setAuthError("Please enter your password.");
+        return;
+      }
+      if (authMode === "signup" && authPassword.length < 6) {
+        setAuthError("Password must be at least 6 characters.");
+        return;
+      }
+      if (requireSignupCode && !authOtpCode.trim()) {
+        setAuthError("Click 'Send Code' and enter the 6-digit verification code from your email.");
+        return;
+      }
     }
+
     setAuthBusy(true);
     try {
-      const res =
-        authMode === "signup"
-          ? await api.signup(authName.trim(), authEmail.trim(), authPassword)
-          : await api.login(authEmail.trim(), authPassword);
+      let res;
+      if (authMode === "signup") {
+        res = await api.signup(authName.trim(), authEmail.trim(), authPassword, authOtpCode.trim());
+      } else if (loginWithCode) {
+        res = await api.verifyAuthCode(authEmail.trim(), authOtpCode.trim());
+      } else {
+        res = await api.login(authEmail.trim(), authPassword);
+      }
       setAuthToken(res.token);
       setAuthPassword("");
+      setAuthOtpCode("");
+      setAuthCodeSentMsg("");
       applyAuthenticatedUser(res.user);
     } catch (err) {
       setAuthError(err.message || "Authentication failed.");
@@ -2515,6 +2579,7 @@ export default function App() {
               onClick={() => {
                 setAuthMode("login");
                 setAuthError("");
+                setAuthCodeSentMsg("");
               }}
             >
               Sign In
@@ -2524,7 +2589,9 @@ export default function App() {
               className={`subtab-btn ${authMode === "signup" ? "active" : ""}`}
               onClick={() => {
                 setAuthMode("signup");
+                setLoginWithCode(false);
                 setAuthError("");
+                setAuthCodeSentMsg("");
               }}
             >
               Create Account
@@ -2534,6 +2601,11 @@ export default function App() {
           {authError && (
             <div className="alert error" style={{ marginBottom: 12 }}>
               {authError}
+            </div>
+          )}
+          {authCodeSentMsg && (
+            <div className="alert ok" style={{ marginBottom: 12 }}>
+              {authCodeSentMsg}
             </div>
           )}
 
@@ -2553,37 +2625,83 @@ export default function App() {
             )}
             <div className="auth-field">
               <label htmlFor="auth-email">Work Email</label>
-              <input
-                id="auth-email"
-                type="email"
-                className="ask-input"
-                value={authEmail}
-                onChange={(e) => setAuthEmail(e.target.value)}
-                placeholder="you@company.com"
-                autoComplete="email"
-                required
-              />
+              <div style={{ display: "flex", gap: 8 }}>
+                <input
+                  id="auth-email"
+                  type="email"
+                  className="ask-input"
+                  style={{ flex: 1 }}
+                  value={authEmail}
+                  onChange={(e) => setAuthEmail(e.target.value)}
+                  placeholder="you@company.com"
+                  autoComplete="email"
+                  required
+                />
+                {(authMode === "signup" ? (authOtpConfig.email_otp_required || authOtpConfig.email_otp_enabled) : loginWithCode) && (
+                  <button
+                    type="button"
+                    className="btn-secondary"
+                    style={{ whiteSpace: "nowrap" }}
+                    disabled={authCodeBusy}
+                    onClick={handleSendAuthCode}
+                  >
+                    {authCodeBusy ? "Sending..." : "Send Code"}
+                  </button>
+                )}
+              </div>
             </div>
-            <div className="auth-field">
-              <label htmlFor="auth-password">Password</label>
-              <input
-                id="auth-password"
-                type="password"
-                className="ask-input"
-                value={authPassword}
-                onChange={(e) => setAuthPassword(e.target.value)}
-                placeholder={authMode === "signup" ? "Minimum 6 characters" : "Enter password"}
-                autoComplete={authMode === "signup" ? "new-password" : "current-password"}
-                required
-              />
-            </div>
+            {!(authMode === "login" && loginWithCode) && (
+              <div className="auth-field">
+                <label htmlFor="auth-password">Password</label>
+                <input
+                  id="auth-password"
+                  type="password"
+                  className="ask-input"
+                  value={authPassword}
+                  onChange={(e) => setAuthPassword(e.target.value)}
+                  placeholder={authMode === "signup" ? "Minimum 6 characters" : "Enter password"}
+                  autoComplete={authMode === "signup" ? "new-password" : "current-password"}
+                  required
+                />
+              </div>
+            )}
+            {(authMode === "signup" ? (authOtpConfig.email_otp_required || authOtpConfig.email_otp_enabled) : loginWithCode) && (
+              <div className="auth-field">
+                <label htmlFor="auth-otp">6-Digit Gmail Verification Code</label>
+                <input
+                  id="auth-otp"
+                  className="ask-input"
+                  value={authOtpCode}
+                  onChange={(e) => setAuthOtpCode(e.target.value)}
+                  placeholder="Enter 6-digit code from email"
+                  inputMode="numeric"
+                  maxLength={8}
+                  required
+                />
+              </div>
+            )}
             <button type="submit" className="btn" disabled={authBusy} style={{ marginTop: 4 }}>
               {authBusy
                 ? "Please wait..."
                 : authMode === "signup"
                 ? "Create Account & Enter Workspace"
+                : loginWithCode
+                ? "Verify Code & Sign In"
                 : "Sign In"}
             </button>
+            {authMode === "login" && authOtpConfig.email_otp_enabled && (
+              <button
+                type="button"
+                className="btn-secondary"
+                onClick={() => {
+                  setLoginWithCode((v) => !v);
+                  setAuthError("");
+                  setAuthCodeSentMsg("");
+                }}
+              >
+                {loginWithCode ? "Use Password Instead" : "Sign In with 6-Digit Gmail Code"}
+              </button>
+            )}
           </form>
 
           <div className="chips" style={{ justifyContent: "center", marginTop: 16 }}>

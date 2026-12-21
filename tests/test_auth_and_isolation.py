@@ -146,3 +146,104 @@ def test_per_user_isolation_across_sources_glossary_logs_and_reports(tmp_path: P
     assert client.get(f"/api/v1/reports/{rep_res['report_id']}").status_code == 200
     assert len(client.get("/api/v1/reports", headers=hdr_a).json()["reports"]) == 1
     assert len(client.get("/api/v1/reports", headers=hdr_b).json()["reports"]) == 0
+
+
+def test_gmail_otp_signup_and_passwordless_login(monkeypatch: pytest.MonkeyPatch) -> None:
+    import re
+    import smtplib
+
+    sent_messages: list[dict] = []
+
+    class _FakeSMTP:
+        def __init__(self, host: str, port: int, timeout: int = 15) -> None:
+            self.host = host
+            self.port = port
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def ehlo(self) -> None:
+            pass
+
+        def starttls(self) -> None:
+            pass
+
+        def login(self, user: str, password: str) -> None:
+            self.logged_in = (user, password)
+
+        def send_message(self, msg) -> None:
+            sent_messages.append({"from": msg["From"], "to": msg["To"], "subject": msg["Subject"]})
+
+    monkeypatch.setattr(smtplib, "SMTP", _FakeSMTP)
+    monkeypatch.setenv("REQUIRE_EMAIL_OTP", "true")
+    monkeypatch.setenv("SMTP_USER", "aryankotur6@gmail.com")
+    monkeypatch.setenv("SMTP_APP_PASSWORD", "abcd efgh ijkl mnop")
+    monkeypatch.setenv("SMTP_FROM_EMAIL", "aryankotur6@gmail.com")
+    get_settings.cache_clear()
+    try:
+        client = TestClient(app)
+        cfg = client.get("/api/v1/auth/config").json()
+        assert cfg["email_otp_enabled"] is True
+        assert cfg["email_otp_required"] is True
+        assert cfg["sender"] == "ary***@gmail.com"
+
+        # Signup without code fails when OTP is required
+        no_code = client.post(
+            "/api/v1/auth/signup",
+            json={"name": "Sam", "email": "sam@example.com", "password": "password-sam"},
+        )
+        assert no_code.status_code == 400
+
+        # Request 6-digit code from Gmail SMTP
+        sc = client.post(
+            "/api/v1/auth/send-code",
+            json={"email": "sam@example.com", "purpose": "signup"},
+        )
+        assert sc.status_code == 200
+        assert len(sent_messages) == 1
+        assert "aryankotur6@gmail.com" in sent_messages[0]["from"]
+        m = re.search(r"(\d{6})", sent_messages[0]["subject"])
+        assert m is not None
+        signup_code = m.group(1)
+
+        # Wrong code fails
+        bad_code = client.post(
+            "/api/v1/auth/signup",
+            json={"name": "Sam", "email": "sam@example.com", "password": "password-sam", "code": "000000"},
+        )
+        assert bad_code.status_code == 400
+
+        # Valid code succeeds
+        ok_signup = client.post(
+            "/api/v1/auth/signup",
+            json={"name": "Sam", "email": "sam@example.com", "password": "password-sam", "code": signup_code},
+        )
+        assert ok_signup.status_code == 200
+        assert ok_signup.json()["user"]["email"] == "sam@example.com"
+
+        # Passwordless login via 6-digit Gmail code
+        lc = client.post(
+            "/api/v1/auth/send-code",
+            json={"email": "sam@example.com", "purpose": "login"},
+        )
+        assert lc.status_code == 200
+        login_code = re.search(r"(\d{6})", sent_messages[-1]["subject"]).group(1)
+        verified = client.post(
+            "/api/v1/auth/verify-code",
+            json={"email": "sam@example.com", "code": login_code},
+        )
+        assert verified.status_code == 200
+        assert verified.json()["token"]
+        # Re-using the same consumed code is rejected
+        reused = client.post(
+            "/api/v1/auth/verify-code",
+            json={"email": "sam@example.com", "code": login_code},
+        )
+        assert reused.status_code == 401
+    finally:
+        for k in ("REQUIRE_EMAIL_OTP", "SMTP_USER", "SMTP_APP_PASSWORD", "SMTP_FROM_EMAIL"):
+            monkeypatch.delenv(k, raising=False)
+        get_settings.cache_clear()
