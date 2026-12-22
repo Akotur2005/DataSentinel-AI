@@ -82,6 +82,16 @@ export const api = {
       method: "POST",
       body: JSON.stringify(payload),
     }),
+  uploadSource: (payload) =>
+    request("/api/v1/connections/upload", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  createBridgeToken: () =>
+    request("/api/v1/bridge/token", {
+      method: "POST",
+    }),
+  getBridgeStatus: () => request("/api/v1/bridge/status"),
   toggleSource: (sourceId, included) =>
     request(`/api/v1/sources/${encodeURIComponent(sourceId)}`, {
       method: "PATCH",

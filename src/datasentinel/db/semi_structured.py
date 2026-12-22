@@ -18,6 +18,8 @@ import httpx
 from pymongo import MongoClient
 
 from datasentinel.config import resolve_container_uri
+from datasentinel.db.bridge import get_bridge_registry, is_bridge_uri
+from datasentinel.db.uploads import is_uploaded_uri, load_uploaded_json_entities, mask_uploaded_uri
 
 
 def _serialize_doc(value: Any) -> Any:
@@ -40,6 +42,11 @@ def _serialize_doc(value: Any) -> Any:
 
 def mask_semi_uri(uri: str) -> str:
     """Mask credentials in a document database URI for display."""
+    if is_uploaded_uri(uri):
+        return mask_uploaded_uri(uri)
+    if is_bridge_uri(uri):
+        meta = get_bridge_registry().get_source_meta(uri)
+        return str(meta.get("masked_uri") or uri) if meta else uri
     if uri.startswith("json://"):
         return uri
     parsed = urlparse(uri)
@@ -52,7 +59,7 @@ def mask_semi_uri(uri: str) -> str:
 
 
 def _is_json_source(uri: str) -> bool:
-    return uri.startswith(("json://", "http://", "https://"))
+    return uri.startswith(("json://", "http://", "https://")) or is_uploaded_uri(uri)
 
 
 def _resolve_json_path(uri: str) -> Path:
@@ -100,7 +107,9 @@ def _load_http_json_entities(uri: str) -> dict[str, list[dict[str, Any]]]:
 
 
 def _load_semi_json_entities(uri: str) -> dict[str, list[dict[str, Any]]]:
-    """Load JSON/JSONL entities from either a local json:// path or an HTTPS/HTTP JSON URL."""
+    """Load JSON/JSONL entities from upload://, local json:// path, or HTTPS/HTTP JSON URL."""
+    if is_uploaded_uri(uri):
+        return load_uploaded_json_entities(uri)
     if uri.startswith(("http://", "https://")):
         return _load_http_json_entities(uri)
     return _load_json_entities(_resolve_json_path(uri))
@@ -172,7 +181,27 @@ def _infer_fields(docs: list[dict[str, Any]]) -> list[dict[str, str]]:
 
 
 def test_semi_structured_connection(uri: str) -> dict[str, Any]:
-    """Verify connectivity to a semi-structured source (MongoDB or JSON/JSONL)."""
+    """Verify connectivity to a semi-structured source (MongoDB, JSON/JSONL, or bridge)."""
+    if is_bridge_uri(uri):
+        try:
+            res = get_bridge_registry().call(uri, "semi_test")
+            return {
+                "connected": bool(res.get("connected", True)),
+                "kind": str(res.get("kind") or "json"),
+                "masked_uri": mask_semi_uri(uri),
+                "entity_count": int(res.get("entity_count", len(res.get("entities") or []))),
+                "entities": list(res.get("entities") or []),
+                "error": res.get("error"),
+            }
+        except Exception as exc:
+            return {
+                "connected": False,
+                "kind": "json",
+                "masked_uri": mask_semi_uri(uri),
+                "entity_count": 0,
+                "entities": [],
+                "error": str(exc),
+            }
     if _is_json_source(uri):
         try:
             entities = _load_semi_json_entities(uri)
@@ -224,6 +253,24 @@ def test_semi_structured_connection(uri: str) -> dict[str, Any]:
 
 def get_semi_structured_summary(uri: str) -> dict[str, Any]:
     """Discover all collections/files and record counts dynamically."""
+    if is_bridge_uri(uri):
+        try:
+            res = get_bridge_registry().call(uri, "semi_summary")
+            return {
+                "connected": bool(res.get("connected", True)),
+                "kind": str(res.get("kind") or "json"),
+                "masked_uri": mask_semi_uri(uri),
+                "entities": dict(res.get("entities") or {}),
+                "error": res.get("error"),
+            }
+        except Exception as exc:
+            return {
+                "connected": False,
+                "kind": "json",
+                "masked_uri": mask_semi_uri(uri),
+                "entities": {},
+                "error": str(exc),
+            }
     if _is_json_source(uri):
         try:
             entities = _load_semi_json_entities(uri)
@@ -250,7 +297,7 @@ def get_semi_structured_summary(uri: str) -> dict[str, Any]:
         db = client[_extract_mongo_db_name(uri)]
         db.command("ping")
         names = sorted(c for c in db.list_collection_names() if not c.startswith("system."))
-        counts = {name: int(db[name].count_documents({})) for name in names}
+        counts = {name: db[name].count_documents({}) for name in names}
         return {
             "connected": True,
             "kind": "mongodb",
@@ -273,6 +320,13 @@ def get_semi_structured_summary(uri: str) -> dict[str, Any]:
 
 def get_semi_structured_schema(uri: str) -> dict[str, Any]:
     """Infer dynamic field schemas from sample documents of every discovered entity."""
+    if is_bridge_uri(uri):
+        res = get_bridge_registry().call(uri, "semi_schema")
+        return {
+            "kind": str(res.get("kind") or "json"),
+            "entities": dict(res.get("entities") or {}),
+            "schema_text": str(res.get("schema_text") or ""),
+        }
     if _is_json_source(uri):
         entities = _load_semi_json_entities(uri)
         schema = {name: _infer_fields(docs) for name, docs in entities.items()}
@@ -311,6 +365,13 @@ def preview_semi_structured_entity(
 ) -> list[dict[str, Any]]:
     """Preview sample records from any discovered semi-structured entity."""
     safe_limit = max(1, min(limit, 50))
+    if is_bridge_uri(uri):
+        res = get_bridge_registry().call(
+            uri,
+            "semi_preview",
+            {"entity": entity, "limit": safe_limit},
+        )
+        return list(res.get("rows") or [])
     if _is_json_source(uri):
         entities = _load_semi_json_entities(uri)
         if entity not in entities:
@@ -388,7 +449,7 @@ def _matches_condition(exists: bool, value: Any, cond: Any) -> bool:
             elif value in expected:
                 return False
         elif op == "$exists":
-            if bool(exists) != bool(expected):
+            if exists != bool(expected):
                 return False
         elif op == "$regex":
             flags = re.IGNORECASE if cond.get("$options", "") == "i" else 0
@@ -532,7 +593,14 @@ def execute_readonly_semi_structured(
     query_spec: dict[str, Any],
     timeout_ms: int = 5000,
 ) -> tuple[list[dict[str, Any]], float]:
-    """Execute a pre-validated read-only query against MongoDB or JSON/JSONL source."""
+    """Execute a pre-validated read-only query against MongoDB, JSON/JSONL, or bridge source."""
+    if is_bridge_uri(uri):
+        res = get_bridge_registry().call(
+            uri,
+            "semi_execute",
+            {"query_spec": query_spec, "timeout_ms": timeout_ms},
+        )
+        return list(res.get("rows") or []), float(res.get("elapsed_ms") or 0.0)
     collection = query_spec["collection"]
     operation = query_spec["operation"]
     start = time.perf_counter()
@@ -569,7 +637,7 @@ def execute_readonly_semi_structured(
         coll = db[collection]
         if operation == "count_documents":
             count = coll.count_documents(query_spec.get("filter", {}), maxTimeMS=timeout_ms)
-            rows = [{"count": int(count)}]
+            rows = [{"count": count}]
         elif operation == "find":
             cursor = coll.find(
                 query_spec.get("filter", {}),

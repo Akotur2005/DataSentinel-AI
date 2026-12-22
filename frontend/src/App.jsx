@@ -1328,6 +1328,11 @@ export default function App() {
   const [customTextTitle, setCustomTextTitle] = useState("");
   const [customTextBody, setCustomTextBody] = useState("");
   const [connFeedback, setConnFeedback] = useState(null);
+  const [uploadingFile, setUploadingFile] = useState(false);
+  const [bridgeInfo, setBridgeInfo] = useState(null);
+  const [bridgeAgents, setBridgeAgents] = useState([]);
+  const [bridgeLoading, setBridgeLoading] = useState(false);
+  const [bridgeCopied, setBridgeCopied] = useState(false);
 
   // Ask Query (Phase 5 Multi-Agent)
   const [question, setQuestion] = useState("");
@@ -1655,6 +1660,78 @@ export default function App() {
       }
     } catch (err) {
       setConnFeedback({ ok: false, text: err.message });
+    }
+  };
+
+  const refreshBridgeStatus = async () => {
+    try {
+      const res = await api.getBridgeStatus();
+      setBridgeAgents(res.agents || []);
+    } catch {
+      // ignore background status errors
+    }
+  };
+
+  useEffect(() => {
+    if (!authUser || activeTab !== "connect") return;
+    refreshBridgeStatus();
+  }, [activeTab, authUser?.user_id]);
+
+  const handleGenerateBridgeToken = async () => {
+    setBridgeLoading(true);
+    setBridgeCopied(false);
+    try {
+      const res = await api.createBridgeToken();
+      setBridgeInfo(res);
+      setBridgeAgents(res.connected_agents || []);
+    } catch (err) {
+      setConnFeedback({ ok: false, text: err.message });
+    } finally {
+      setBridgeLoading(false);
+    }
+  };
+
+  const handleUploadFile = async (e) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+    setConnFeedback(null);
+    if (file.size > 10 * 1024 * 1024) {
+      setConnFeedback({ ok: false, text: "Uploaded file exceeds 10 MB limit." });
+      return;
+    }
+    setUploadingFile(true);
+    try {
+      const contentBase64 = await new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => {
+          const dataUrl = String(reader.result || "");
+          const commaIdx = dataUrl.indexOf(",");
+          resolve(commaIdx >= 0 ? dataUrl.slice(commaIdx + 1) : dataUrl);
+        };
+        reader.onerror = () => reject(new Error("Could not read selected file."));
+        reader.readAsDataURL(file);
+      });
+      const targetDept =
+        addDept.trim() ||
+        (effectiveSection !== "all" && effectiveSection !== "general" ? formatSectionLabel(effectiveSection) : "");
+      const res = await api.uploadSource({
+        name: addName.trim() || file.name.replace(/\.[^.]+$/, ""),
+        department: targetDept,
+        filename: file.name,
+        content_base64: contentBase64,
+        included: addIncluded,
+      });
+      setConnFeedback({
+        ok: true,
+        text: `Uploaded '${res.name}'${res.department ? ` (${res.department})` : ""} — ${res.table_count ?? res.entity_count ?? 0} tables/collections ready.`,
+      });
+      setAddName("");
+      await refreshAll();
+    } catch (err) {
+      setConnFeedback({ ok: false, text: err.message || "File upload failed." });
+    } finally {
+      setUploadingFile(false);
     }
   };
 
@@ -3096,6 +3173,26 @@ export default function App() {
                       + Add Database
                     </button>
                   </div>
+
+                  <div style={{ marginTop: 8, paddingTop: 10, borderTop: "1px solid var(--border)" }}>
+                    <div className="card-label">Or Upload File (.csv, .db, .sqlite, .json — No DB Link Needed)</div>
+                    <label
+                      className="btn-secondary"
+                      style={{ display: "inline-block", cursor: uploadingFile ? "wait" : "pointer" }}
+                    >
+                      {uploadingFile ? "Uploading & Indexing..." : "Choose CSV / SQLite / JSON File"}
+                      <input
+                        type="file"
+                        accept=".csv,.db,.sqlite,.sqlite3,.json,.jsonl"
+                        onChange={handleUploadFile}
+                        disabled={uploadingFile}
+                        style={{ display: "none" }}
+                      />
+                    </label>
+                    <span className="card-sub" style={{ marginLeft: 8 }}>
+                      Up to 10 MB · Auto-converts CSV to SQL
+                    </span>
+                  </div>
                 </div>
 
                 {devMode && vecSources.length > 0 && (
@@ -3166,6 +3263,87 @@ export default function App() {
                   onRemove={handleRemoveSource}
                 />
               </div>
+            </div>
+
+            <div className="card" style={{ marginTop: 14 }}>
+              <div className="topbar" style={{ marginBottom: 6 }}>
+                <h4 style={{ margin: 0 }}>Private Local DB Bridge (Keep DB Offline &amp; Live)</h4>
+                <span className={`badge ${bridgeAgents.length > 0 ? "ok" : "planned"}`}>
+                  {bridgeAgents.length > 0 ? `${bridgeAgents.length} Agent Online` : "No Local Agent Connected"}
+                </span>
+              </div>
+              <p className="card-sub" style={{ marginBottom: 10 }}>
+                Don&apos;t want to enter database passwords online? Run our lightweight connector on your own PC or office server. Your DB URI &amp; credentials stay 100% on your machine while live queries run over a secure tunnel.
+              </p>
+              <div className="meta-row" style={{ marginBottom: bridgeInfo ? 10 : 0 }}>
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={handleGenerateBridgeToken}
+                  disabled={bridgeLoading}
+                >
+                  {bridgeLoading ? "Generating..." : "Generate Pairing Command"}
+                </button>
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  onClick={async () => {
+                    await refreshBridgeStatus();
+                    await refreshAll();
+                  }}
+                >
+                  Refresh Live Agents
+                </button>
+                {bridgeInfo?.script_url && (
+                  <a
+                    href={bridgeInfo.script_url}
+                    download="datasentinel_agent.py"
+                    className="btn-secondary"
+                    style={{ textDecoration: "none" }}
+                  >
+                    Download datasentinel_agent.py
+                  </a>
+                )}
+              </div>
+
+              {bridgeInfo && (
+                <div className="code-block" style={{ maxHeight: "none", marginTop: 6 }}>
+                  <div style={{ marginBottom: 6, color: "var(--muted)" }}>
+                    1) Install WebSocket client once: <code>pip install websockets</code> (add <code>sqlalchemy</code> if connecting local Postgres/MySQL)
+                  </div>
+                  <div style={{ marginBottom: 6, color: "var(--muted)" }}>
+                    2) Download <code>datasentinel_agent.py</code> and run in your folder (or pass <code>--scan-dir ./data</code>):
+                  </div>
+                  <div style={{ wordBreak: "break-all", marginBottom: 8 }}>{bridgeInfo.command_hint}</div>
+                  <button
+                    type="button"
+                    className="btn-secondary"
+                    onClick={() => {
+                      navigator.clipboard?.writeText(bridgeInfo.command_hint);
+                      setBridgeCopied(true);
+                    }}
+                  >
+                    {bridgeCopied ? "Copied!" : "Copy Command"}
+                  </button>
+                </div>
+              )}
+
+              {bridgeAgents.length > 0 && (
+                <div style={{ marginTop: 10 }}>
+                  {bridgeAgents.map((ag) => (
+                    <div key={ag.agent_id} className="source-item">
+                      <div className="source-item-meta">
+                        <div className="source-item-title">
+                          {ag.agent_name} <span className="badge ok">LIVE TUNNEL</span>
+                        </div>
+                        <div className="source-item-uri">
+                          {ag.source_count} private source(s): {(ag.sources || []).map((s) => s.name).join(", ")}
+                        </div>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
 
             <div className="card" style={{ marginTop: 14 }}>

@@ -15,6 +15,8 @@ from sqlalchemy import create_engine, inspect, text
 from sqlalchemy.engine import Engine, make_url
 
 from datasentinel.config import resolve_container_uri
+from datasentinel.db.bridge import get_bridge_registry, is_bridge_uri
+from datasentinel.db.uploads import is_uploaded_uri, mask_uploaded_uri, resolve_uploaded_sqlite_uri
 
 SYSTEM_SCHEMAS = {"pg_catalog", "information_schema", "mysql", "performance_schema", "sys"}
 _ENGINE_CACHE: dict[str, Engine] = {}
@@ -117,8 +119,10 @@ def _resolve_remote_sqlite_uri(uri: str) -> str:
 
 
 def normalize_structured_uri(uri: str) -> str:
-    """Normalize postgres://, postgresql://, mysql://, and remote HTTP(S) SQLite URIs."""
+    """Normalize postgres://, postgresql://, mysql://, upload://, and remote HTTP(S) SQLite URIs."""
     cleaned = resolve_container_uri(uri)
+    if is_uploaded_uri(cleaned):
+        return resolve_uploaded_sqlite_uri(cleaned)
     if _is_remote_sqlite_uri(cleaned):
         return _resolve_remote_sqlite_uri(cleaned)
     if cleaned.startswith("postgres://"):
@@ -142,6 +146,11 @@ def _serialize_value(value: Any) -> Any:
 
 def mask_uri(uri: str) -> str:
     """Return a display-safe connection string with password masked."""
+    if is_uploaded_uri(uri):
+        return mask_uploaded_uri(uri)
+    if is_bridge_uri(uri):
+        meta = get_bridge_registry().get_source_meta(uri)
+        return str(meta.get("masked_uri") or uri) if meta else uri
     if _is_remote_sqlite_uri(uri):
         parsed = urlparse(uri.strip())
         if parsed.password:
@@ -157,8 +166,11 @@ def mask_uri(uri: str) -> str:
 
 def detect_dialect(uri: str) -> str:
     """Identify the SQL dialect name from a SQLAlchemy URI."""
-    if _is_remote_sqlite_uri(uri):
+    if is_uploaded_uri(uri) or _is_remote_sqlite_uri(uri):
         return "sqlite"
+    if is_bridge_uri(uri):
+        meta = get_bridge_registry().get_source_meta(uri)
+        return str(meta.get("dialect") or "sqlite") if meta else "sqlite"
     try:
         return make_url(normalize_structured_uri(uri)).get_backend_name()
     except Exception:
@@ -242,6 +254,26 @@ def _discover_tables(engine: Engine) -> list[str]:
 def test_structured_connection(uri: str) -> dict[str, Any]:
     """Validate connectivity and return basic metadata for a structured SQL source."""
     dialect = detect_dialect(uri)
+    if is_bridge_uri(uri):
+        try:
+            res = get_bridge_registry().call(uri, "structured_test")
+            return {
+                "connected": bool(res.get("connected", True)),
+                "dialect": str(res.get("dialect") or dialect),
+                "masked_uri": mask_uri(uri),
+                "table_count": int(res.get("table_count", len(res.get("tables") or []))),
+                "tables": list(res.get("tables") or []),
+                "error": res.get("error"),
+            }
+        except Exception as exc:
+            return {
+                "connected": False,
+                "dialect": dialect,
+                "masked_uri": mask_uri(uri),
+                "table_count": 0,
+                "tables": [],
+                "error": str(exc),
+            }
     engine: Engine | None = None
     try:
         engine = create_structured_engine(uri, use_pool=False)
@@ -273,6 +305,24 @@ def test_structured_connection(uri: str) -> dict[str, Any]:
 def get_structured_summary(uri: str) -> dict[str, Any]:
     """Discover all tables and row counts (fast metadata estimates for large PostgreSQL DBs)."""
     dialect = detect_dialect(uri)
+    if is_bridge_uri(uri):
+        try:
+            res = get_bridge_registry().call(uri, "structured_summary")
+            return {
+                "connected": bool(res.get("connected", True)),
+                "dialect": str(res.get("dialect") or dialect),
+                "masked_uri": mask_uri(uri),
+                "entities": dict(res.get("entities") or {}),
+                "error": res.get("error"),
+            }
+        except Exception as exc:
+            return {
+                "connected": False,
+                "dialect": dialect,
+                "masked_uri": mask_uri(uri),
+                "entities": {},
+                "error": str(exc),
+            }
     engine: Engine | None = None
     counts: dict[str, int] = {}
     try:
@@ -359,6 +409,14 @@ def get_structured_summary(uri: str) -> dict[str, Any]:
 
 def get_structured_schema(uri: str) -> dict[str, Any]:
     """Introspect tables, columns, types, and foreign keys dynamically."""
+    if is_bridge_uri(uri):
+        res = get_bridge_registry().call(uri, "structured_schema")
+        return {
+            "dialect": str(res.get("dialect") or detect_dialect(uri)),
+            "entities": dict(res.get("entities") or {}),
+            "relationships": list(res.get("relationships") or []),
+            "schema_text": str(res.get("schema_text") or ""),
+        }
     dialect = detect_dialect(uri)
     engine = create_structured_engine(uri)
     tables: dict[str, list[dict[str, Any]]] = {}
@@ -469,6 +527,13 @@ def get_structured_schema(uri: str) -> dict[str, Any]:
 def preview_structured_entity(uri: str, entity: str, limit: int = 15) -> list[dict[str, Any]]:
     """Preview rows from any discovered table in the connected structured source."""
     safe_limit = max(1, min(limit, 50))
+    if is_bridge_uri(uri):
+        res = get_bridge_registry().call(
+            uri,
+            "structured_preview",
+            {"entity": entity, "limit": safe_limit},
+        )
+        return list(res.get("rows") or [])
     engine = create_structured_engine(uri)
     try:
         available = _discover_tables(engine)
@@ -496,6 +561,17 @@ def execute_readonly_sql(
     timeout_ms: int = 5000,
 ) -> tuple[list[str], list[dict[str, Any]], float]:
     """Execute a validated SELECT query in read-only mode with dialect-appropriate timeout."""
+    if is_bridge_uri(uri):
+        res = get_bridge_registry().call(
+            uri,
+            "structured_execute",
+            {"sql": sql, "timeout_ms": timeout_ms},
+        )
+        return (
+            [str(c) for c in (res.get("columns") or [])],
+            list(res.get("rows") or []),
+            float(res.get("elapsed_ms") or 0.0),
+        )
     dialect = detect_dialect(uri)
     engine = create_structured_engine(uri)
     start = time.perf_counter()

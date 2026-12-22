@@ -2,6 +2,7 @@
 
 import time
 from dataclasses import dataclass
+from pathlib import Path
 from threading import Lock
 from typing import Any
 
@@ -12,6 +13,8 @@ from datasentinel.db.audit import (
     load_saved_sources,
     replace_saved_sources,
 )
+from datasentinel.db.bridge import get_bridge_registry, is_bridge_uri
+from datasentinel.db.uploads import is_uploaded_uri, prepare_and_store_upload, remove_uploaded_uri
 from datasentinel.db.semi_structured import (
     execute_readonly_semi_structured,
     get_semi_structured_schema,
@@ -290,11 +293,22 @@ class ConnectionManager:
         source_type: str | None = None,
         included_only: bool = False,
     ) -> list[SourceConfig]:
-        """Return copies of registered sources (including any monkeypatched legacy active entry)."""
+        """Return copies of registered sources (including live bridge and legacy active entries)."""
         active = self.get_active()
         with self._lock:
             items = [SourceConfig(**vars(s)) for s in self._sources]
         items.extend(self._virtual_sources_from_active(active))
+        for b in get_bridge_registry().get_sources_for_user(self._user_id):
+            items.append(
+                SourceConfig(
+                    id=b["id"],
+                    source_type=b["source_type"],
+                    name=b["name"],
+                    uri=b["uri"],
+                    department=b["department"],
+                    included=b["included"],
+                )
+            )
         if source_type:
             items = [s for s in items if s.source_type == source_type]
         if included_only:
@@ -320,6 +334,21 @@ class ConnectionManager:
 
     def set_source_included(self, source_id: str, included: bool) -> dict[str, Any]:
         """Include or exclude a registered source from Multi-Agent queries."""
+        if source_id.startswith("bridge-"):
+            updated = get_bridge_registry().set_source_included(self._user_id, source_id, included)
+            if updated is not None:
+                self.invalidate_schema_cache()
+                return self._serialize_source(
+                    SourceConfig(
+                        id=updated["id"],
+                        source_type=updated["source_type"],
+                        name=updated["name"],
+                        uri=updated["uri"],
+                        department=updated["department"],
+                        included=updated["included"],
+                    )
+                )
+            raise ValueError(f"Source '{source_id}' not found.")
         with self._lock:
             for src in self._sources:
                 if src.id == source_id:
@@ -332,13 +361,27 @@ class ConnectionManager:
 
     def remove_source(self, source_id: str) -> bool:
         """Disconnect and remove a specific registered source by ID."""
+        if source_id.startswith("bridge-"):
+            removed_bridge = get_bridge_registry().remove_source(self._user_id, source_id)
+            if removed_bridge:
+                self.invalidate_schema_cache()
+            return removed_bridge
+        removed_uris: list[str] = []
         with self._lock:
             before = len(self._sources)
-            self._sources = [s for s in self._sources if s.id != source_id]
+            kept: list[SourceConfig] = []
+            for s in self._sources:
+                if s.id == source_id:
+                    removed_uris.append(s.uri)
+                else:
+                    kept.append(s)
+            self._sources = kept
             removed = len(self._sources) < before
             if removed:
                 self._sync_legacy_state_locked()
                 self._persist_locked()
+        for u in removed_uris:
+            remove_uploaded_uri(u)
         if removed:
             self.invalidate_schema_cache()
             clear_engine_cache()
@@ -346,13 +389,22 @@ class ConnectionManager:
 
     def clear_source_type(self, source_type: str) -> int:
         """Disconnect all registered sources for a given type."""
+        removed_uris: list[str] = []
         with self._lock:
             before = len(self._sources)
-            self._sources = [s for s in self._sources if s.source_type != source_type]
+            kept: list[SourceConfig] = []
+            for s in self._sources:
+                if s.source_type == source_type:
+                    removed_uris.append(s.uri)
+                else:
+                    kept.append(s)
+            self._sources = kept
             removed = before - len(self._sources)
             if removed:
                 self._sync_legacy_state_locked()
                 self._persist_locked()
+        for u in removed_uris:
+            remove_uploaded_uri(u)
         if removed:
             self.invalidate_schema_cache(source_type)
             if source_type == "structured":
@@ -365,7 +417,13 @@ class ConnectionManager:
             extra: dict[str, Any] = {"dialect": detect_dialect(src.uri)}
         elif src.source_type == "semi_structured":
             masked = mask_semi_uri(src.uri)
-            kind = "json" if src.uri.startswith("json://") else "mongodb"
+            if is_bridge_uri(src.uri):
+                meta = get_bridge_registry().get_source_meta(src.uri) or {}
+                kind = str(meta.get("kind") or "json")
+            elif src.uri.startswith(("json://", "http://", "https://")) or is_uploaded_uri(src.uri):
+                kind = "json"
+            else:
+                kind = "mongodb"
             extra = {"kind": kind}
         else:
             masked = mask_uri(src.ro_uri or src.uri)
@@ -381,6 +439,29 @@ class ConnectionManager:
             "masked_uri": masked,
             **extra,
         }
+
+    def add_uploaded_source(
+        self,
+        name: str,
+        filename: str,
+        raw_bytes: bytes,
+        department: str = "",
+        included: bool = True,
+    ) -> dict[str, Any]:
+        """Store an uploaded .csv/.db/.sqlite/.json/.jsonl file and register it as a live source."""
+        source_type, upload_uri = prepare_and_store_upload(
+            filename=filename,
+            raw_bytes=raw_bytes,
+            user_id=self._user_id,
+        )
+        clean_name = name.strip() or Path(filename).stem or "Uploaded Dataset"
+        if source_type == "structured":
+            result = self.set_structured(clean_name, upload_uri, department=department, included=included)
+        else:
+            result = self.set_semi_structured(clean_name, upload_uri, department=department, included=included)
+        if not result.get("connected"):
+            remove_uploaded_uri(upload_uri)
+        return result
 
     def describe_connections(self) -> dict[str, Any]:
         struct_list = [self._serialize_source(s) for s in self.list_sources("structured")]

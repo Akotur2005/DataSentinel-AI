@@ -1,13 +1,14 @@
 """FastAPI backend for DataSentinel AI (Phases 1-5: Plug-and-Play Sources + Vector DB + 6-Agent LangGraph)."""
 
+import base64
 from contextlib import asynccontextmanager
 import os
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi import FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, PlainTextResponse
 from pydantic import BaseModel, Field
 
 from datasentinel import __version__
@@ -15,11 +16,13 @@ from datasentinel.agents.graph import _scoped_session_id, run_multi_agent_workfl
 from datasentinel.agents.memory import get_session_memory
 from datasentinel.auth import (
     create_access_token,
+    create_bridge_token,
     get_current_user_id,
     hash_password,
     reset_current_user_id,
     set_current_user_id,
     verify_access_token,
+    verify_bridge_token,
     verify_password,
 )
 from datasentinel.config import get_settings
@@ -37,6 +40,7 @@ from datasentinel.db.audit import (
     list_shared_reports,
     save_shared_report,
 )
+from datasentinel.db.bridge import get_bridge_registry
 from datasentinel.db.manager import get_connection_manager
 from datasentinel.evaluation import run_full_self_evaluation
 from datasentinel.db.semi_structured import test_semi_structured_connection
@@ -142,6 +146,7 @@ async def _auth_user_context_middleware(request: Request, call_next):
     is_public = (
         path == "/health"
         or path.startswith("/api/v1/auth/")
+        or path == "/api/v1/bridge/agent.py"
         or (request.method == "GET" and path.startswith("/api/v1/reports/") and path != "/api/v1/reports")
     )
 
@@ -189,6 +194,16 @@ class ConnectionPayload(BaseModel):
     department: str = Field(default="", max_length=80)
     included: bool = True
     replace_existing: bool = False
+
+
+class UploadConnectionPayload(BaseModel):
+    """Direct file upload (.csv, .db, .sqlite, .json, .jsonl) payload."""
+
+    name: str = Field(default="", max_length=120)
+    department: str = Field(default="", max_length=80)
+    filename: str = Field(..., min_length=3, max_length=260)
+    content_base64: str = Field(..., min_length=1)
+    included: bool = True
 
 
 class VectorConnectionPayload(BaseModel):
@@ -439,6 +454,120 @@ def connect_semi_structured(payload: ConnectionPayload) -> dict:
     if not result["connected"]:
         raise HTTPException(status_code=400, detail=result.get("error") or "Connection failed")
     return result
+
+
+@app.post("/api/v1/connections/upload")
+def connect_uploaded_file(payload: UploadConnectionPayload) -> dict:
+    """Upload a .csv, .db/.sqlite, or .json/.jsonl file without exposing any database URI."""
+    try:
+        raw_bytes = base64.b64decode(payload.content_base64.encode("ascii"), validate=True)
+        result = get_connection_manager().add_uploaded_source(
+            name=payload.name,
+            filename=payload.filename,
+            raw_bytes=raw_bytes,
+            department=payload.department,
+            included=payload.included,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Upload failed: {exc}") from exc
+    if not result.get("connected"):
+        raise HTTPException(status_code=400, detail=result.get("error") or "Upload connection failed")
+    return result
+
+
+@app.post("/api/v1/bridge/token")
+def create_local_bridge_token(request: Request) -> dict:
+    """Generate a per-user pairing token and copy-ready command for datasentinel_agent.py."""
+    uid = get_current_user_id()
+    token = create_bridge_token(uid)
+    base_http = str(request.base_url).rstrip("/")
+    ws_base = (
+        "wss://" + base_http[len("https://") :]
+        if base_http.startswith("https://")
+        else "ws://" + base_http[len("http://") :]
+    )
+    ws_url = f"{ws_base}/api/v1/bridge/ws"
+    script_url = f"{base_http}/api/v1/bridge/agent.py"
+    return {
+        "token": token,
+        "ws_url": ws_url,
+        "script_url": script_url,
+        "command_hint": (
+            f'python datasentinel_agent.py --url "{ws_url}" --token "{token}" '
+            f'--db "Local DB|Retail|sqlite:///path/to/your.db"'
+        ),
+        "connected_agents": get_bridge_registry().get_agents_for_user(uid),
+    }
+
+
+@app.get("/api/v1/bridge/status")
+def get_local_bridge_status() -> dict:
+    """Return active local datasentinel-agent sessions for the current user."""
+    uid = get_current_user_id()
+    agents = get_bridge_registry().get_agents_for_user(uid)
+    return {"connected_count": len(agents), "agents": agents}
+
+
+@app.get("/api/v1/bridge/agent.py")
+def download_bridge_agent_script() -> PlainTextResponse:
+    """Serve the standalone datasentinel_agent.py script directly for quick local pairing."""
+    script_path = Path(__file__).resolve().parents[3] / "scripts" / "datasentinel_agent.py"
+    if not script_path.exists():
+        raise HTTPException(status_code=404, detail="Agent script not found.")
+    return PlainTextResponse(
+        content=script_path.read_text(encoding="utf-8"),
+        media_type="text/x-python",
+        headers={"Content-Disposition": 'attachment; filename="datasentinel_agent.py"'},
+    )
+
+
+@app.websocket("/api/v1/bridge/ws")
+async def bridge_websocket(websocket: WebSocket, token: str = Query(default="")) -> None:
+    """Outbound WebSocket tunnel for private local databases via datasentinel-agent."""
+    user_id = verify_bridge_token(token)
+    if user_id is None:
+        await websocket.close(code=1008)
+        return
+    await websocket.accept()
+    registry = get_bridge_registry()
+    import asyncio
+
+    loop = asyncio.get_running_loop()
+    active_agent_id: str | None = None
+    ctx_tok = set_current_user_id(user_id)
+    try:
+        while True:
+            msg = await websocket.receive_json()
+            mtype = str(msg.get("type") or "")
+            if mtype == "register":
+                active_agent_id = str(msg.get("agent_id") or "default").strip() or "default"
+                agent_name = str(msg.get("agent_name") or "Local Agent").strip()
+                sources = list(msg.get("sources") or [])
+                registry.register_agent(
+                    user_id=user_id,
+                    agent_id=active_agent_id,
+                    agent_name=agent_name,
+                    ws=websocket,
+                    loop=loop,
+                    sources=sources,
+                )
+                get_connection_manager().invalidate_schema_cache()
+                await websocket.send_json({"type": "registered", "agent_id": active_agent_id})
+            elif mtype == "rpc_result":
+                registry.resolve_rpc(str(msg.get("req_id") or ""), msg)
+            elif mtype == "pong":
+                continue
+    except WebSocketDisconnect:
+        pass
+    except Exception:
+        pass
+    finally:
+        if active_agent_id is not None:
+            registry.unregister_agent(user_id, active_agent_id, ws=websocket)
+            get_connection_manager().invalidate_schema_cache()
+        reset_current_user_id(ctx_tok)
 
 
 @app.post("/api/v1/connections/vector")

@@ -118,3 +118,33 @@ def verify_access_token(token: str) -> dict[str, str] | None:
         }
     except Exception:
         return None
+
+
+def create_bridge_token(user_id: str, ttl_days: int = 30) -> str:
+    """Issue a signed HMAC-SHA256 pairing token scoped to the local bridge agent."""
+    payload = {
+        "sub": (user_id or "").strip(),
+        "purpose": "bridge",
+        "exp": int(time.time()) + max(1, ttl_days) * 24 * 3600,
+    }
+    encoded = _b64url_encode(json.dumps(payload, separators=(",", ":")).encode("utf-8"))
+    sig = hmac.new(_get_signing_secret(), encoded.encode("ascii"), hashlib.sha256).digest()
+    return f"{encoded}.{_b64url_encode(sig)}"
+
+
+def verify_bridge_token(token: str) -> str | None:
+    """Verify a local bridge token and return the owning user_id (or '' if valid anon), else None."""
+    try:
+        encoded, sig_b64 = (token or "").strip().split(".", 1)
+        expected_sig = hmac.new(_get_signing_secret(), encoded.encode("ascii"), hashlib.sha256).digest()
+        actual_sig = _b64url_decode(sig_b64)
+        if not hmac.compare_digest(actual_sig, expected_sig):
+            return None
+        payload = json.loads(_b64url_decode(encoded).decode("utf-8"))
+        if payload.get("purpose") != "bridge":
+            return None
+        if int(payload.get("exp", 0)) < int(time.time()):
+            return None
+        return str(payload.get("sub") or "").strip()
+    except Exception:
+        return None

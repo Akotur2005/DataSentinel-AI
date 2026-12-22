@@ -252,6 +252,17 @@ def _ensure_pg_schema(conn: Any, uri_key: str) -> None:
                 user_id TEXT NOT NULL DEFAULT ''
             )
             """,
+            """
+            CREATE TABLE IF NOT EXISTS uploaded_files (
+                file_id TEXT NOT NULL,
+                user_id TEXT NOT NULL DEFAULT '',
+                filename TEXT NOT NULL,
+                source_type TEXT NOT NULL,
+                content_b64 TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                PRIMARY KEY (file_id, user_id)
+            )
+            """,
         ]
         for stmt in ddl_statements:
             conn.execute(stmt)
@@ -438,6 +449,19 @@ def _connect() -> Generator[Any, None, None]:
         sc_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(semantic_query_cache)").fetchall()}
         if "user_id" not in sc_cols:
             conn.execute("ALTER TABLE semantic_query_cache ADD COLUMN user_id TEXT NOT NULL DEFAULT ''")
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS uploaded_files (
+                file_id TEXT NOT NULL,
+                user_id TEXT NOT NULL DEFAULT '',
+                filename TEXT NOT NULL,
+                source_type TEXT NOT NULL,
+                content_b64 TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                PRIMARY KEY (file_id, user_id)
+            )
+            """
+        )
         conn.commit()
         yield conn
     finally:
@@ -560,7 +584,7 @@ def _infer_department(source_name: str, explicit_dept: str = "") -> str:
     clean = (explicit_dept or "").strip().lower()
     if clean:
         return clean
-    m = re.search(r"\(([^()]+)\)\s*$", str(source_name or ""))
+    m = re.search(r"\(([^()]+)\)\s*$", source_name or "")
     return m.group(1).strip().lower() if m else ""
 
 
@@ -1039,3 +1063,62 @@ def find_semantic_cache_match(
                 )
                 conn.commit()
     return best
+
+
+def save_uploaded_file(
+    file_id: str,
+    filename: str,
+    source_type: str,
+    raw_bytes: bytes,
+    user_id: str | None = None,
+) -> None:
+    """Persist an uploaded DB/CSV/JSON payload scoped by user_id."""
+    uid = get_current_user_id() if user_id is None else user_id
+    created_at = datetime.now(timezone.utc).isoformat()
+    encoded = base64.b64encode(raw_bytes).decode("ascii")
+    with _AUDIT_LOCK:
+        with _connect() as conn:
+            conn.execute(
+                "DELETE FROM uploaded_files WHERE file_id = ? AND user_id = ?",
+                (file_id, uid),
+            )
+            conn.execute(
+                """
+                INSERT INTO uploaded_files (file_id, user_id, filename, source_type, content_b64, created_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (file_id, uid, filename, source_type, encoded, created_at),
+            )
+            conn.commit()
+
+
+def get_uploaded_file(file_id: str, user_id: str | None = None) -> dict[str, Any] | None:
+    """Fetch an uploaded file record scoped by user_id."""
+    uid = get_current_user_id() if user_id is None else user_id
+    with _connect() as conn:
+        row = conn.execute(
+            """
+            SELECT file_id, user_id, filename, source_type, content_b64, created_at
+            FROM uploaded_files
+            WHERE file_id = ? AND user_id = ?
+            """,
+            (file_id, uid),
+        ).fetchone()
+    if not row:
+        return None
+    record = dict(row)
+    record["raw_bytes"] = base64.b64decode(str(record.pop("content_b64")).encode("ascii"))
+    return record
+
+
+def delete_uploaded_file(file_id: str, user_id: str | None = None) -> bool:
+    """Delete an uploaded file record for the active user."""
+    uid = get_current_user_id() if user_id is None else user_id
+    with _AUDIT_LOCK:
+        with _connect() as conn:
+            cur = conn.execute(
+                "DELETE FROM uploaded_files WHERE file_id = ? AND user_id = ?",
+                (file_id, uid),
+            )
+            conn.commit()
+            return cur.rowcount > 0
