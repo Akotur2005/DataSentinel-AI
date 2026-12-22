@@ -1364,6 +1364,7 @@ export default function App() {
     return stored.length > 0 ? stored[stored.length - 1].result : null;
   });
   const [devMode, setDevMode] = useState(() => loadDevMode());
+  const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
   const [askError, setAskError] = useState("");
   const [askView, setAskView] = useState("overview"); // "overview" | "analysis" | "tables" | "charts" | "logs"
   const [tablesSourceFilter, setTablesSourceFilter] = useState("all");
@@ -2690,10 +2691,26 @@ export default function App() {
 
   return (
     <div className="layout">
-      <aside className="sidebar">
-        <div className="brand">
-          <h1>DataSentinel AI</h1>
-          <p>{devMode ? "Multi-Source LangGraph Platform" : "Executive Business Analytics"}</p>
+      {mobileSidebarOpen && (
+        <div
+          className="sidebar-backdrop"
+          onClick={() => setMobileSidebarOpen(false)}
+        />
+      )}
+      <aside className={`sidebar ${mobileSidebarOpen ? "open" : ""}`}>
+        <div className="brand" style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 8 }}>
+          <div>
+            <h1>DataSentinel AI</h1>
+            <p>{devMode ? "Multi-Source LangGraph Platform" : "Executive Business Analytics"}</p>
+          </div>
+          <button
+            type="button"
+            className="sidebar-close-btn"
+            onClick={() => setMobileSidebarOpen(false)}
+            aria-label="Close sidebar"
+          >
+            ✕
+          </button>
         </div>
 
         {devMode ? (
@@ -2784,7 +2801,10 @@ export default function App() {
           <button
             type="button"
             className="sidebar-mini-btn"
-            onClick={handleNewChat}
+            onClick={() => {
+              setMobileSidebarOpen(false);
+              handleNewChat();
+            }}
             title="Archive current chat and start a new one"
           >
             + New
@@ -2803,9 +2823,15 @@ export default function App() {
                   key={chat.sessionId}
                   role="button"
                   tabIndex={0}
-                  onClick={() => handleLoadSavedChat(chat)}
+                  onClick={() => {
+                    setMobileSidebarOpen(false);
+                    handleLoadSavedChat(chat);
+                  }}
                   onKeyDown={(e) => {
-                    if (e.key === "Enter" || e.key === " ") handleLoadSavedChat(chat);
+                    if (e.key === "Enter" || e.key === " ") {
+                      setMobileSidebarOpen(false);
+                      handleLoadSavedChat(chat);
+                    }
                   }}
                   className={`saved-chat-item ${isCurrent ? "active" : ""}`}
                 >
@@ -2881,15 +2907,25 @@ export default function App() {
 
       <main className="main">
         <div className="topbar">
-          <div>
-            <h2 style={{ margin: 0, fontSize: "1.2rem" }}>
-              {devMode ? "DataSentinel Multi-Agent Workspace" : "DataSentinel Business Workspace"}
-            </h2>
-            <p className="card-sub" style={{ margin: 0 }}>
-              {devMode
-                ? "Multi-Source SQL + MongoDB/JSON + pgvector + Visual Analytics"
-                : "Ask questions, inspect KPIs, and share verified charts across all your company data"}
-            </p>
+          <div style={{ display: "flex", alignItems: "flex-start", gap: 10, minWidth: 0 }}>
+            <button
+              type="button"
+              className="mobile-menu-btn"
+              onClick={() => setMobileSidebarOpen(true)}
+              aria-label="Open workspace menu"
+            >
+              ☰ Menu
+            </button>
+            <div style={{ minWidth: 0 }}>
+              <h2 style={{ margin: 0, fontSize: "1.2rem" }}>
+                {devMode ? "DataSentinel Multi-Agent Workspace" : "DataSentinel Business Workspace"}
+              </h2>
+              <p className="card-sub" style={{ margin: 0 }}>
+                {devMode
+                  ? "Multi-Source SQL + MongoDB/JSON + pgvector + Visual Analytics"
+                  : "Ask questions, inspect KPIs, and share verified charts across all your company data"}
+              </p>
+            </div>
           </div>
           <div className="tabs">
             <button
