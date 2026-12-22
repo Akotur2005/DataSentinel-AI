@@ -347,7 +347,7 @@ class LLMManager:
                 else:
                     clean_base = self._ollama_base_url
             if auto_failover is not None:
-                self._auto_failover = bool(auto_failover)
+                self._auto_failover = auto_failover
 
             self._config = LLMConfig(
                 provider=norm_provider,

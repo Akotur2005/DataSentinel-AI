@@ -985,64 +985,79 @@ function VisualChartCard({ chart, rows = null }) {
       </div>
 
       {chartType === "donut" ? (
-        <div className="donut-wrap">
-          <svg viewBox="0 0 220 220" style={{ width: 190, height: 190, flexShrink: 0 }}>
-            {(() => {
-              let offset = 0;
-              const radius = 72;
-              const circ = 2 * Math.PI * radius;
-              return points.slice(0, 8).map((p, idx) => {
-                const frac = totalSum > 0 ? Math.max(0, p.value) / totalSum : 0;
-                const dash = frac * circ;
-                const seg = (
-                  <circle
-                    key={idx}
-                    cx="110"
-                    cy="110"
-                    r={radius}
-                    fill="transparent"
-                    stroke={CHART_PALETTE[idx % CHART_PALETTE.length]}
-                    strokeWidth={hoveredIdx === idx ? 32 : 26}
-                    strokeDasharray={`${dash} ${circ - dash}`}
-                    strokeDashoffset={-offset}
-                    transform="rotate(-90 110 110)"
-                    onMouseEnter={() => setHoveredIdx(idx)}
-                    onMouseLeave={() => setHoveredIdx(null)}
-                  >
-                    <title>{`${p.label}: ${formatNum(p.value)} (${(frac * 100).toFixed(1)}%)`}</title>
-                  </circle>
-                );
-                offset += dash;
-                return seg;
-              });
-            })()}
-            <text x="110" y="106" textAnchor="middle" fontSize="11" fill="#98a6cc">
-              {hoveredIdx !== null ? "Selected" : "Total"}
-            </text>
-            <text x="110" y="124" textAnchor="middle" fontSize="13" fontWeight="700" fill="#f8fafc">
-              {hoveredIdx !== null ? formatNum(yVals[hoveredIdx]) : formatNum(totalSum)}
-            </text>
-          </svg>
-          <div className="donut-legend">
-            {points.slice(0, 8).map((p, idx) => {
-              const pct = totalSum > 0 ? ((Math.max(0, p.value) / totalSum) * 100).toFixed(1) : "0.0";
-              return (
-                <div
-                  key={idx}
-                  className={`donut-legend-row ${hoveredIdx === idx ? "active" : ""}`}
-                  onMouseEnter={() => setHoveredIdx(idx)}
-                  onMouseLeave={() => setHoveredIdx(null)}
-                >
-                  <span className="donut-dot" style={{ background: CHART_PALETTE[idx % CHART_PALETTE.length] }} />
-                  <span className="donut-lbl">{p.label}</span>
-                  <span className="donut-val">
-                    {showValues ? `${formatNum(p.value)} (${pct}%)` : `${pct}%`}
-                  </span>
-                </div>
-              );
-            })}
-          </div>
-        </div>
+        (() => {
+          const donutPoints =
+            points.length > 8
+              ? [
+                  ...points.slice(0, 7),
+                  {
+                    label: `Other (${points.length - 7})`,
+                    value: points.slice(7).reduce((acc, p) => acc + Math.max(0, p.value), 0),
+                  },
+                ]
+              : points;
+          const donutTotal = donutPoints.reduce((acc, p) => acc + Math.max(0, p.value), 0);
+          let offset = 0;
+          const radius = 72;
+          const circ = 2 * Math.PI * radius;
+          return (
+            <div className="donut-wrap">
+              <svg viewBox="0 0 220 220" style={{ width: 190, height: 190, flexShrink: 0 }}>
+                {donutPoints.map((p, idx) => {
+                  const frac = donutTotal > 0 ? Math.max(0, p.value) / donutTotal : 0;
+                  const dash = frac * circ;
+                  const seg = (
+                    <circle
+                      key={idx}
+                      cx="110"
+                      cy="110"
+                      r={radius}
+                      fill="transparent"
+                      stroke={CHART_PALETTE[idx % CHART_PALETTE.length]}
+                      strokeWidth={hoveredIdx === idx ? 32 : 26}
+                      strokeDasharray={`${dash} ${Math.max(0, circ - dash)}`}
+                      strokeDashoffset={-offset}
+                      transform="rotate(-90 110 110)"
+                      onMouseEnter={() => setHoveredIdx(idx)}
+                      onMouseLeave={() => setHoveredIdx(null)}
+                    >
+                      <title>{`${p.label}: ${formatNum(p.value)} (${(frac * 100).toFixed(1)}%)`}</title>
+                    </circle>
+                  );
+                  offset += dash;
+                  return seg;
+                })}
+                <text x="110" y="106" textAnchor="middle" fontSize="11" fill="#98a6cc">
+                  {hoveredIdx !== null ? "Selected" : "Total"}
+                </text>
+                <text x="110" y="124" textAnchor="middle" fontSize="13" fontWeight="700" fill="#f8fafc">
+                  {hoveredIdx !== null && donutPoints[hoveredIdx]
+                    ? formatNum(donutPoints[hoveredIdx].value)
+                    : formatNum(donutTotal)}
+                </text>
+              </svg>
+              <div className="donut-legend">
+                {donutPoints.map((p, idx) => {
+                  const pct = donutTotal > 0 ? ((Math.max(0, p.value) / donutTotal) * 100).toFixed(1) : "0.0";
+                  return (
+                    <div
+                      key={idx}
+                      className={`donut-legend-row ${hoveredIdx === idx ? "active" : ""}`}
+                      onMouseEnter={() => setHoveredIdx(idx)}
+                      onMouseLeave={() => setHoveredIdx(null)}
+                    >
+                      <span className="donut-dot" style={{ background: CHART_PALETTE[idx % CHART_PALETTE.length] }} />
+                      <span className="donut-lbl">{p.label}</span>
+                      <span className="donut-val">
+                        {showValues ? `${formatNum(p.value)} (${pct}%)` : `${pct}%`}
+                      </span>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          );
+        })()
       ) : chartType === "horiz" ? (
         <svg viewBox={`0 0 ${width} ${height}`} className="chart-svg">
           {xVals.map((label, idx) => {
