@@ -1388,6 +1388,7 @@ export default function App() {
   const [glossaryDeptInput, setGlossaryDeptInput] = useState("");
   const [glossaryDefInput, setGlossaryDefInput] = useState("");
   const [shareUrl, setShareUrl] = useState("");
+  const [shareReportId, setShareReportId] = useState("");
   const [shareError, setShareError] = useState("");
   const [sharedReportView, setSharedReportView] = useState(null);
   const [sharedReportLoading, setSharedReportLoading] = useState(false);
@@ -2263,14 +2264,26 @@ export default function App() {
     try {
       const activeQuestion =
         chatHistory.find((t) => t.id === activeTurnId)?.question || question || "DataSentinel Report";
-      const res = await api.createReport(activeQuestion, askResult);
+      const res = await api.createReport(activeQuestion, askResult, 7);
       const fullUrl = `${window.location.origin}${res.share_path}`;
       setShareUrl(fullUrl);
+      setShareReportId(res.report_id || "");
       if (navigator.clipboard?.writeText) {
         navigator.clipboard.writeText(fullUrl).catch(() => {});
       }
     } catch (err) {
       setShareError(err.message || "Could not create shared snapshot.");
+    }
+  };
+
+  const handleRevokeShareReport = async () => {
+    if (!shareReportId) return;
+    try {
+      await api.revokeReport(shareReportId);
+      setShareUrl("");
+      setShareReportId("");
+    } catch (err) {
+      setShareError(err.message || "Could not revoke shared link.");
     }
   };
 
@@ -2684,6 +2697,9 @@ export default function App() {
             <span className="badge ok">Encrypted URI Vault</span>
             <span className="badge active">Read-Only SQL/NoSQL</span>
           </div>
+          <p className="card-sub" style={{ textAlign: "center", marginTop: 12, fontSize: "0.74rem" }}>
+            Demo workspace: avoid sensitive/production data on free tiers. Password reset is not available yet.
+          </p>
         </div>
       </div>
     );
@@ -3789,11 +3805,18 @@ export default function App() {
                   </div>
                 </div>
                 {shareUrl && (
-                  <div className="alert ok" style={{ marginBottom: 10 }}>
-                    Read-only link created (copied to clipboard):{" "}
-                    <a href={shareUrl} target="_blank" rel="noreferrer" style={{ color: "#93c5fd" }}>
-                      {shareUrl}
-                    </a>
+                  <div className="alert ok meta-row" style={{ marginBottom: 10, justifyContent: "space-between" }}>
+                    <span>
+                      Read-only link (expires in 7 days, copied):{" "}
+                      <a href={shareUrl} target="_blank" rel="noreferrer" style={{ color: "#93c5fd" }}>
+                        {shareUrl}
+                      </a>
+                    </span>
+                    {shareReportId && (
+                      <button type="button" className="btn-danger-mini" onClick={handleRevokeShareReport}>
+                        Revoke Link
+                      </button>
+                    )}
                   </div>
                 )}
                 {shareError && <div className="alert error">{shareError}</div>}

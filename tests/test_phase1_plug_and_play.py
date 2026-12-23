@@ -98,12 +98,18 @@ def test_resolve_container_uri_rewrites_localhost_only_in_container(monkeypatch)
 
 
 def test_https_json_semi_structured_source(monkeypatch) -> None:
+    import socket
     import httpx
     from datasentinel.db.semi_structured import (
         execute_readonly_semi_structured,
         get_semi_structured_schema,
         preview_semi_structured_entity,
         test_semi_structured_connection,
+    )
+
+    monkeypatch.setattr(
+        "datasentinel.db.net_security.socket.getaddrinfo",
+        lambda host, port, **kw: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))],
     )
 
     class _FakeResp:
@@ -151,6 +157,7 @@ def test_https_json_semi_structured_source(monkeypatch) -> None:
 
 def test_https_remote_sqlite_structured_source(tmp_path: Path, monkeypatch) -> None:
     from contextlib import contextmanager
+    import socket
     import httpx
     from datasentinel.db.structured import (
         detect_dialect,
@@ -159,6 +166,11 @@ def test_https_remote_sqlite_structured_source(tmp_path: Path, monkeypatch) -> N
         mask_uri,
         preview_structured_entity,
         test_structured_connection,
+    )
+
+    monkeypatch.setattr(
+        "datasentinel.db.net_security.socket.getaddrinfo",
+        lambda host, port, **kw: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))],
     )
 
     sample_db = tmp_path / "remote_retail.db"

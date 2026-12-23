@@ -150,12 +150,16 @@ export const api = {
     request(`/api/v1/sessions/${encodeURIComponent(sessionId)}`, {
       method: "DELETE",
     }),
-  createReport: (question, payload) =>
+  createReport: (question, payload, ttlDays = 7) =>
     request("/api/v1/reports", {
       method: "POST",
-      body: JSON.stringify({ question, payload }),
+      body: JSON.stringify({ question, payload, ttl_days: ttlDays }),
     }),
   getReport: (reportId) => request(`/api/v1/reports/${encodeURIComponent(reportId)}`),
+  revokeReport: (reportId) =>
+    request(`/api/v1/reports/${encodeURIComponent(reportId)}`, {
+      method: "DELETE",
+    }),
   getLlmConfig: () => request("/api/v1/llm"),
   configureLlm: (payload) =>
     request("/api/v1/llm", {

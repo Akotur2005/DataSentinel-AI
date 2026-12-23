@@ -57,6 +57,8 @@ def _collect_numbers_from_obj(obj: Any, bucket: set[float]) -> None:
     if isinstance(obj, (int, float)):
         bucket.add(float(obj))
     elif isinstance(obj, str):
+        for _, val in _extract_numeric_tokens_from_text(obj, include_scale=True):
+            bucket.add(val)
         for _, val in _extract_numeric_tokens_from_text(obj, include_scale=False):
             bucket.add(val)
     elif isinstance(obj, dict):

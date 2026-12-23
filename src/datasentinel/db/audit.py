@@ -15,7 +15,7 @@ import secrets
 import sqlite3
 from collections.abc import Generator
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from threading import Lock
 from typing import Any
@@ -235,7 +235,9 @@ def _ensure_pg_schema(conn: Any, uri_key: str) -> None:
                 question TEXT NOT NULL,
                 status TEXT NOT NULL,
                 payload_json TEXT NOT NULL,
-                user_id TEXT NOT NULL DEFAULT ''
+                user_id TEXT NOT NULL DEFAULT '',
+                expires_at TEXT NOT NULL DEFAULT '',
+                revoked INTEGER NOT NULL DEFAULT 0
             )
             """,
             """
@@ -266,6 +268,18 @@ def _ensure_pg_schema(conn: Any, uri_key: str) -> None:
         ]
         for stmt in ddl_statements:
             conn.execute(stmt)
+        for col_name, col_def in (
+            ("expires_at", "TEXT NOT NULL DEFAULT ''"),
+            ("revoked", "INTEGER NOT NULL DEFAULT 0"),
+        ):
+            try:
+                conn.execute(f"SELECT {col_name} FROM shared_reports LIMIT 0")
+            except Exception:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+                conn.execute(f"ALTER TABLE shared_reports ADD COLUMN {col_name} {col_def}")
         conn.commit()
         _PG_INIT_DONE.add(uri_key)
 
@@ -423,13 +437,19 @@ def _connect() -> Generator[Any, None, None]:
                 question TEXT NOT NULL,
                 status TEXT NOT NULL,
                 payload_json TEXT NOT NULL,
-                user_id TEXT NOT NULL DEFAULT ''
+                user_id TEXT NOT NULL DEFAULT '',
+                expires_at TEXT NOT NULL DEFAULT '',
+                revoked INTEGER NOT NULL DEFAULT 0
             )
             """
         )
         sr_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(shared_reports)").fetchall()}
         if "user_id" not in sr_cols:
             conn.execute("ALTER TABLE shared_reports ADD COLUMN user_id TEXT NOT NULL DEFAULT ''")
+        if "expires_at" not in sr_cols:
+            conn.execute("ALTER TABLE shared_reports ADD COLUMN expires_at TEXT NOT NULL DEFAULT ''")
+        if "revoked" not in sr_cols:
+            conn.execute("ALTER TABLE shared_reports ADD COLUMN revoked INTEGER NOT NULL DEFAULT 0")
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS semantic_query_cache (
@@ -887,35 +907,39 @@ def format_glossary_context(question: str = "") -> tuple[str, list[dict[str, Any
 # Shareable Cloud Snapshot Links (/report/{report_id})
 # ---------------------------------------------------------------------------
 
-def save_shared_report(question: str, payload: dict[str, Any]) -> dict[str, Any]:
-    """Persist an immutable credential-scrubbed read-only snapshot under a short random ID."""
-    report_id = secrets.token_hex(4)
-    created_at = datetime.now(timezone.utc).isoformat()
+def save_shared_report(question: str, payload: dict[str, Any], ttl_days: int = 7) -> dict[str, Any]:
+    """Persist an immutable credential-scrubbed read-only snapshot with high-entropy ID and expiry."""
+    report_id = secrets.token_urlsafe(18)
+    now_dt = datetime.now(timezone.utc)
+    created_at = now_dt.isoformat()
+    safe_ttl = max(1, min(ttl_days, 30))
+    expires_at = (now_dt + timedelta(days=safe_ttl)).isoformat()
     safe_json = _scrub_credentials(json.dumps(payload, default=str))
     uid = get_current_user_id()
     with _AUDIT_LOCK:
         with _connect() as conn:
             conn.execute(
                 """
-                INSERT INTO shared_reports (report_id, created_at, question, status, payload_json, user_id)
-                VALUES (?, ?, ?, ?, ?, ?)
+                INSERT INTO shared_reports (report_id, created_at, question, status, payload_json, user_id, expires_at, revoked)
+                VALUES (?, ?, ?, ?, ?, ?, ?, 0)
                 """,
-                (report_id, created_at, question, str(payload.get("status", "executed")), safe_json, uid),
+                (report_id, created_at, question, str(payload.get("status", "executed")), safe_json, uid, expires_at),
             )
             conn.commit()
     return {
         "report_id": report_id,
         "share_path": f"/report/{report_id}",
         "created_at": created_at,
+        "expires_at": expires_at,
     }
 
 
 def get_shared_report(report_id: str) -> dict[str, Any] | None:
-    """Fetch a read-only shared report snapshot by report_id."""
+    """Fetch an active, non-expired, non-revoked read-only shared report snapshot by report_id."""
     with _connect() as conn:
         row = conn.execute(
             """
-            SELECT report_id, created_at, question, status, payload_json
+            SELECT report_id, created_at, question, status, payload_json, expires_at, revoked
             FROM shared_reports
             WHERE report_id = ?
             """,
@@ -924,6 +948,16 @@ def get_shared_report(report_id: str) -> dict[str, Any] | None:
     if not row:
         return None
     item = dict(row)
+    if int(item.get("revoked") or 0) == 1:
+        return None
+    exp_raw = str(item.get("expires_at") or "").strip()
+    if exp_raw:
+        try:
+            exp_dt = datetime.fromisoformat(exp_raw.replace("Z", "+00:00"))
+            if exp_dt < datetime.now(timezone.utc):
+                return None
+        except ValueError:
+            pass
     try:
         item["payload"] = json.loads(item.pop("payload_json", "{}") or "{}")
     except Exception:
@@ -931,16 +965,29 @@ def get_shared_report(report_id: str) -> dict[str, Any] | None:
     return item
 
 
+def revoke_shared_report(report_id: str, user_id: str | None = None) -> bool:
+    """Revoke an existing shared report snapshot owned by the active user."""
+    uid = get_current_user_id() if user_id is None else user_id
+    with _AUDIT_LOCK:
+        with _connect() as conn:
+            cur = conn.execute(
+                "UPDATE shared_reports SET revoked = 1 WHERE report_id = ? AND user_id = ?",
+                (report_id.strip(), uid),
+            )
+            conn.commit()
+            return cur.rowcount > 0
+
+
 def list_shared_reports(limit: int = 15) -> list[dict[str, Any]]:
-    """List recent shared report metadata for the active user."""
+    """List recent non-revoked shared report metadata for the active user."""
     safe_limit = max(1, min(limit, 50))
     uid = get_current_user_id()
     with _connect() as conn:
         rows = conn.execute(
             """
-            SELECT report_id, created_at, question, status
+            SELECT report_id, created_at, question, status, expires_at
             FROM shared_reports
-            WHERE user_id = ?
+            WHERE user_id = ? AND COALESCE(revoked, 0) = 0
             ORDER BY created_at DESC
             LIMIT ?
             """,

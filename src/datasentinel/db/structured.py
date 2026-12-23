@@ -8,7 +8,7 @@ from decimal import Decimal
 from pathlib import Path
 from threading import Lock
 from typing import Any
-from urllib.parse import quote, urlparse
+from urllib.parse import quote, urljoin, urlparse
 
 import httpx
 from sqlalchemy import create_engine, inspect, text
@@ -16,6 +16,7 @@ from sqlalchemy.engine import Engine, make_url
 
 from datasentinel.config import resolve_container_uri
 from datasentinel.db.bridge import get_bridge_registry, is_bridge_uri
+from datasentinel.db.net_security import normalize_github_blob_url, validate_public_https_url
 from datasentinel.db.uploads import is_uploaded_uri, mask_uploaded_uri, resolve_uploaded_sqlite_uri
 
 SYSTEM_SCHEMAS = {"pg_catalog", "information_schema", "mysql", "performance_schema", "sys"}
@@ -24,7 +25,7 @@ _ENGINE_LOCK = Lock()
 _REMOTE_SQLITE_LOCK = Lock()
 _REMOTE_SQLITE_MAGIC = b"SQLite format 3\x00"
 _REMOTE_SQLITE_TTL_SECONDS = 900.0
-_REMOTE_SQLITE_MAX_BYTES = 100 * 1024 * 1024
+_REMOTE_SQLITE_MAX_BYTES = 50 * 1024 * 1024
 
 
 def clear_engine_cache() -> None:
@@ -44,19 +45,7 @@ def _is_remote_sqlite_uri(uri: str) -> bool:
 
 
 def _to_raw_download_url(uri: str) -> str:
-    cleaned = uri.strip()
-    parsed = urlparse(cleaned)
-    if parsed.netloc.lower() == "github.com":
-        parts = [p for p in parsed.path.split("/") if p]
-        if len(parts) >= 4 and parts[2] == "blob":
-            raw_path = "/" + "/".join([parts[0], parts[1], *parts[3:]])
-            return parsed._replace(
-                netloc="raw.githubusercontent.com",
-                path=raw_path,
-                query="",
-                fragment="",
-            ).geturl()
-    return cleaned
+    return normalize_github_blob_url(uri)
 
 
 def _ro_sqlite_uri(cache_path: Path) -> str:
@@ -64,11 +53,8 @@ def _ro_sqlite_uri(cache_path: Path) -> str:
 
 
 def _resolve_remote_sqlite_uri(uri: str) -> str:
-    """Download and cache a remote read-only SQLite file over HTTP(S)."""
-    raw_url = _to_raw_download_url(uri)
-    parsed = urlparse(raw_url)
-    if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc:
-        raise ValueError(f"Unsupported remote SQLite URL: {uri}")
+    """Download and cache a remote read-only SQLite file over SSRF-validated HTTPS."""
+    raw_url = validate_public_https_url(_to_raw_download_url(uri))
 
     cache_dir = Path(tempfile.gettempdir()) / "datasentinel_remote_sqlite"
     digest = hashlib.sha256(raw_url.encode("utf-8")).hexdigest()[:24]
@@ -82,32 +68,43 @@ def _resolve_remote_sqlite_uri(uri: str) -> str:
 
         cache_dir.mkdir(parents=True, exist_ok=True)
         tmp_path = cache_dir / f"{digest}.tmp"
-        total = 0
-        header = b""
         try:
-            with httpx.stream("GET", raw_url, follow_redirects=True, timeout=20.0) as resp:
-                resp.raise_for_status()
-                with tmp_path.open("wb") as fh:
-                    for chunk in resp.iter_bytes(chunk_size=65536):
-                        if not chunk:
-                            continue
-                        if len(header) < len(_REMOTE_SQLITE_MAGIC):
-                            need = len(_REMOTE_SQLITE_MAGIC) - len(header)
-                            header += chunk[:need]
-                            if len(header) == len(_REMOTE_SQLITE_MAGIC) and header != _REMOTE_SQLITE_MAGIC:
+            current_url = raw_url
+            for hop in range(4):
+                validate_public_https_url(current_url)
+                with httpx.stream("GET", current_url, follow_redirects=False, timeout=20.0) as resp:
+                    status = getattr(resp, "status_code", 200)
+                    if status in {301, 302, 303, 307, 308}:
+                        loc = getattr(resp, "headers", {}).get("location") or ""
+                        if not loc or hop >= 3:
+                            raise ValueError("Remote SQLite URL exceeded maximum allowed redirects.")
+                        current_url = validate_public_https_url(urljoin(current_url, loc))
+                        continue
+                    resp.raise_for_status()
+                    total = 0
+                    header = b""
+                    with tmp_path.open("wb") as fh:
+                        for chunk in resp.iter_bytes(chunk_size=65536):
+                            if not chunk:
+                                continue
+                            if len(header) < len(_REMOTE_SQLITE_MAGIC):
+                                need = len(_REMOTE_SQLITE_MAGIC) - len(header)
+                                header += chunk[:need]
+                                if len(header) == len(_REMOTE_SQLITE_MAGIC) and header != _REMOTE_SQLITE_MAGIC:
+                                    raise ValueError(
+                                        "Remote URL did not return a valid SQLite database file "
+                                        "(for GitHub files, link directly to the .db/.sqlite file)."
+                                    )
+                            total += len(chunk)
+                            if total > _REMOTE_SQLITE_MAX_BYTES:
                                 raise ValueError(
-                                    "Remote URL did not return a valid SQLite database file "
-                                    "(for GitHub files, link directly to the .db/.sqlite file)."
+                                    f"Remote SQLite database exceeds {_REMOTE_SQLITE_MAX_BYTES // (1024 * 1024)} MB limit."
                                 )
-                        total += len(chunk)
-                        if total > _REMOTE_SQLITE_MAX_BYTES:
-                            raise ValueError(
-                                f"Remote SQLite database exceeds {_REMOTE_SQLITE_MAX_BYTES // (1024 * 1024)} MB limit."
-                            )
-                        fh.write(chunk)
-            if len(header) < len(_REMOTE_SQLITE_MAGIC) or header != _REMOTE_SQLITE_MAGIC:
-                raise ValueError("Remote URL did not return a valid SQLite database file.")
-            os.replace(tmp_path, cache_path)
+                            fh.write(chunk)
+                    if len(header) < len(_REMOTE_SQLITE_MAGIC) or header != _REMOTE_SQLITE_MAGIC:
+                        raise ValueError("Remote URL did not return a valid SQLite database file.")
+                    os.replace(tmp_path, cache_path)
+                    break
         finally:
             if tmp_path.exists():
                 try:

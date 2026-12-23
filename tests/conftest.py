@@ -4,6 +4,7 @@ from pathlib import Path
 
 import pytest
 
+from datasentinel.api.main import reset_rate_limits
 from datasentinel.config import get_settings
 from datasentinel.db.manager import get_connection_manager
 from datasentinel.llm.client import get_llm_manager
@@ -11,6 +12,7 @@ from datasentinel.llm.client import get_llm_manager
 
 @pytest.fixture(autouse=True)
 def _isolate_test_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    reset_rate_limits()
     monkeypatch.setenv("AUDIT_DB_PATH", str(tmp_path / "test_audit.db"))
     monkeypatch.setenv("AUDIT_PG_URI", "")
     monkeypatch.setenv("STRUCTURED_URI", "")

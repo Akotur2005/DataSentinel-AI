@@ -12,13 +12,14 @@ from decimal import Decimal
 from pathlib import Path
 from threading import Lock
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 
 import httpx
 from pymongo import MongoClient
 
 from datasentinel.config import resolve_container_uri
 from datasentinel.db.bridge import get_bridge_registry, is_bridge_uri
+from datasentinel.db.net_security import validate_public_https_url
 from datasentinel.db.uploads import is_uploaded_uri, load_uploaded_json_entities, mask_uploaded_uri
 
 
@@ -70,21 +71,40 @@ def _resolve_json_path(uri: str) -> Path:
 _HTTP_JSON_LOCK = Lock()
 _HTTP_JSON_CACHE: dict[str, tuple[float, dict[str, list[dict[str, Any]]]]] = {}
 _HTTP_JSON_TTL_SECONDS = 120.0
+_HTTP_JSON_MAX_BYTES = 5 * 1024 * 1024
 
 
 def _load_http_json_entities(uri: str) -> dict[str, list[dict[str, Any]]]:
-    """Fetch an HTTPS/HTTP JSON endpoint and map arrays/collections into semi-structured entities."""
+    """Fetch an HTTPS JSON endpoint safely (SSRF-checked, bounded size) into semi-structured entities."""
+    safe_url = validate_public_https_url(uri)
     now = time.monotonic()
     with _HTTP_JSON_LOCK:
-        cached = _HTTP_JSON_CACHE.get(uri)
+        cached = _HTTP_JSON_CACHE.get(safe_url)
         if cached and (now - cached[0]) < _HTTP_JSON_TTL_SECONDS:
             return cached[1]
 
-    resp = httpx.get(uri, follow_redirects=True, timeout=10.0)
+    resp = None
+    current_url = safe_url
+    for hop in range(4):
+        validate_public_https_url(current_url)
+        resp = httpx.get(current_url, follow_redirects=False, timeout=10.0)
+        status = getattr(resp, "status_code", 200)
+        if status in {301, 302, 303, 307, 308}:
+            loc = getattr(resp, "headers", {}).get("location") or ""
+            if not loc or hop >= 3:
+                raise ValueError("Remote JSON URL exceeded maximum allowed redirects.")
+            current_url = validate_public_https_url(urljoin(current_url, loc))
+            continue
+        break
+
+    assert resp is not None
     resp.raise_for_status()
+    raw_content = getattr(resp, "content", None)
+    if isinstance(raw_content, (bytes, bytearray)) and len(raw_content) > _HTTP_JSON_MAX_BYTES:
+        raise ValueError(f"Remote JSON response exceeds {_HTTP_JSON_MAX_BYTES // (1024 * 1024)} MB limit.")
     parsed = resp.json()
 
-    stem = Path(urlparse(uri).path.rstrip("/") or "records").stem or "records"
+    stem = Path(urlparse(safe_url).path.rstrip("/") or "records").stem or "records"
     entities: dict[str, list[dict[str, Any]]] = {}
     if isinstance(parsed, list):
         entities[stem] = [r if isinstance(r, dict) else {"value": r} for r in parsed]
@@ -102,7 +122,7 @@ def _load_http_json_entities(uri: str) -> dict[str, list[dict[str, Any]]]:
         entities[stem] = [{"value": parsed}]
 
     with _HTTP_JSON_LOCK:
-        _HTTP_JSON_CACHE[uri] = (time.monotonic(), entities)
+        _HTTP_JSON_CACHE[safe_url] = (time.monotonic(), entities)
     return entities
 
 

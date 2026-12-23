@@ -1,9 +1,12 @@
 """FastAPI backend for DataSentinel AI (Phases 1-5: Plug-and-Play Sources + Vector DB + 6-Agent LangGraph)."""
 
 import base64
+from collections import deque
 from contextlib import asynccontextmanager
 import os
 from pathlib import Path
+from threading import Lock
+import time
 from typing import Any
 
 from fastapi import FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
@@ -38,6 +41,7 @@ from datasentinel.db.audit import (
     get_user_by_id,
     list_glossary_terms,
     list_shared_reports,
+    revoke_shared_report,
     save_shared_report,
 )
 from datasentinel.db.bridge import get_bridge_registry
@@ -276,6 +280,7 @@ class ShareReportPayload(BaseModel):
 
     question: str = Field(..., min_length=1, max_length=1000)
     payload: dict[str, Any]
+    ttl_days: int = Field(default=7, ge=1, le=30)
 
 
 class LLMConfigurePayload(BaseModel):
@@ -346,9 +351,77 @@ def health() -> dict:
     }
 
 
+class _SlidingRateLimiter:
+    """Thread-safe in-memory sliding-window rate limiter."""
+
+    def __init__(self) -> None:
+        self._lock = Lock()
+        self._buckets: dict[str, deque[float]] = {}
+
+    def is_limited(self, key: str, max_hits: int, window_s: float) -> tuple[bool, int]:
+        now = time.monotonic()
+        cutoff = now - window_s
+        with self._lock:
+            q = self._buckets.setdefault(key, deque())
+            while q and q[0] <= cutoff:
+                q.popleft()
+            if len(q) >= max_hits:
+                retry_after = max(1, int(q[0] + window_s - now))
+                return True, retry_after
+            return False, 0
+
+    def record(self, key: str, window_s: float) -> None:
+        now = time.monotonic()
+        cutoff = now - window_s
+        with self._lock:
+            q = self._buckets.setdefault(key, deque())
+            while q and q[0] <= cutoff:
+                q.popleft()
+            q.append(now)
+
+    def clear_key(self, key: str) -> None:
+        with self._lock:
+            self._buckets.pop(key, None)
+
+    def clear_all(self) -> None:
+        with self._lock:
+            self._buckets.clear()
+
+
+_RATE_LIMITER = _SlidingRateLimiter()
+_LOGIN_MAX_FAILURES = 8
+_LOGIN_WINDOW_S = 300.0
+_SIGNUP_MAX_ATTEMPTS = 10
+_SIGNUP_WINDOW_S = 300.0
+_REPORT_READ_MAX = 30
+_REPORT_READ_WINDOW_S = 60.0
+
+
+def reset_rate_limits() -> None:
+    """Reset in-memory auth/report rate limiter buckets (used by test fixtures)."""
+    _RATE_LIMITER.clear_all()
+
+
+def _client_ip(request: Request) -> str:
+    forwarded = request.headers.get("x-forwarded-for", "").split(",")[0].strip()
+    if forwarded:
+        return forwarded
+    return request.client.host if request.client else "unknown"
+
+
 @app.post("/api/v1/auth/signup")
-def auth_signup(payload: SignUpPayload) -> dict:
+def auth_signup(payload: SignUpPayload, request: Request) -> dict:
     """Create a new isolated user account and return a signed bearer token."""
+    ip = _client_ip(request)
+    signup_key = f"signup:{ip}"
+    limited, retry_after = _RATE_LIMITER.is_limited(signup_key, _SIGNUP_MAX_ATTEMPTS, _SIGNUP_WINDOW_S)
+    if limited:
+        raise HTTPException(
+            status_code=429,
+            detail="Too many signup attempts. Please try again shortly.",
+            headers={"Retry-After": str(retry_after)},
+        )
+    _RATE_LIMITER.record(signup_key, _SIGNUP_WINDOW_S)
     try:
         pw_hash = hash_password(payload.password)
         user = create_user(email=payload.email, name=payload.name, password_hash=pw_hash)
@@ -359,11 +432,27 @@ def auth_signup(payload: SignUpPayload) -> dict:
 
 
 @app.post("/api/v1/auth/login")
-def auth_login(payload: LoginPayload) -> dict:
+def auth_login(payload: LoginPayload, request: Request) -> dict:
     """Sign in with email & password and return a signed bearer token."""
+    ip = _client_ip(request)
+    email_key = (payload.email or "").strip().lower()
+    rate_key = f"login:{ip}:{email_key}"
+    ip_key = f"login_ip:{ip}"
+    for key in (rate_key, ip_key):
+        limited, retry_after = _RATE_LIMITER.is_limited(key, _LOGIN_MAX_FAILURES, _LOGIN_WINDOW_S)
+        if limited:
+            raise HTTPException(
+                status_code=429,
+                detail="Too many failed login attempts. Please wait a few minutes and try again.",
+                headers={"Retry-After": str(retry_after)},
+            )
+
     user_row = get_user_by_email(payload.email)
     if not user_row or not verify_password(payload.password, str(user_row.get("password_hash") or "")):
+        _RATE_LIMITER.record(rate_key, _LOGIN_WINDOW_S)
+        _RATE_LIMITER.record(ip_key, _LOGIN_WINDOW_S)
         raise HTTPException(status_code=401, detail="Invalid email or password.")
+    _RATE_LIMITER.clear_key(rate_key)
     public_user = {
         "user_id": user_row["user_id"],
         "email": user_row["email"],
@@ -827,8 +916,8 @@ def reset_session_memory(session_id: str) -> dict:
 
 @app.post("/api/v1/reports")
 def create_shared_report_endpoint(body: ShareReportPayload) -> dict:
-    """Save a verified read-only snapshot and return its shareable /report/{id} path."""
-    return save_shared_report(body.question, body.payload)
+    """Save a verified read-only snapshot and return its expiring shareable /report/{id} path."""
+    return save_shared_report(body.question, body.payload, ttl_days=body.ttl_days)
 
 
 @app.get("/api/v1/reports")
@@ -839,12 +928,30 @@ def list_shared_reports_endpoint(limit: int = Query(default=15, ge=1, le=50)) ->
 
 
 @app.get("/api/v1/reports/{report_id}")
-def read_shared_report_endpoint(report_id: str) -> dict:
-    """Retrieve a read-only shared report snapshot by ID."""
+def read_shared_report_endpoint(report_id: str, request: Request) -> dict:
+    """Retrieve a read-only shared report snapshot by ID (rate-limited, checks expiry & revoke)."""
+    ip = _client_ip(request)
+    r_key = f"report_read:{ip}"
+    limited, retry_after = _RATE_LIMITER.is_limited(r_key, _REPORT_READ_MAX, _REPORT_READ_WINDOW_S)
+    if limited:
+        raise HTTPException(
+            status_code=429,
+            detail="Too many report lookup requests.",
+            headers={"Retry-After": str(retry_after)},
+        )
+    _RATE_LIMITER.record(r_key, _REPORT_READ_WINDOW_S)
     report = get_shared_report(report_id)
     if not report:
-        raise HTTPException(status_code=404, detail=f"Shared report '{report_id}' not found.")
+        raise HTTPException(status_code=404, detail="Shared report not found, expired, or revoked.")
     return report
+
+
+@app.delete("/api/v1/reports/{report_id}")
+def revoke_shared_report_endpoint(report_id: str) -> dict:
+    """Revoke a shared report snapshot owned by the active user."""
+    if not revoke_shared_report(report_id):
+        raise HTTPException(status_code=404, detail="Shared report not found.")
+    return {"revoked": True, "report_id": report_id}
 
 
 @app.get("/api/v1/llm")
